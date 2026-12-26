@@ -35,7 +35,15 @@ software. [Upstream documentation](UPSTREAM.md) describes those targets.
 
 - Launch to see a local inventory. Choose **Check for updates** (⌘R) to
   refresh the inventory and fetch version information. Checking on launch
-  is optional and off by default. Closing the window quits the app.
+  is optional and off by default.
+- **Menu bar count** is on by default. The number is the total in **Updates**
+  after the last completed check, even while searching. An ellipsis means
+  a check is in progress. A dash means no check has finished or no versions
+  could be verified. Zero means no updates among the apps verified. Open
+  the menu for the check time, unverified count and a manual refresh.
+- Closing the window keeps the menu available. Reopening it does not trigger
+  another check. Quit with ⌘Q or **Quit Matoi**. Turn off **Menu bar count**
+  to quit on window close. Results are in memory only. There is no timer.
 - Search with ⌘F. Updates appear first after a check. **Unverified** includes
   missing sources, failed lookups, uncertain matches and signature metadata
   problems. A version marked current only reflects the selected source.
@@ -60,8 +68,8 @@ metadata. Apple can receive batches of App Store bundle IDs and a storefront
 code. Homebrew can receive cask names. Publishers and redirect destinations
 can see requests for feed URLs, including any query parameters. These
 requests reveal the network address and may reveal which apps are installed.
-The public cask index is cached in the sandbox. Matoi keeps the launch
-preference locally and has no analytics or remote catalogue refresh.
+The public cask index is cached in the sandbox. Matoi keeps the launch and
+menu bar preferences locally and has no analytics or remote catalogue refresh.
 
 The client limits response sizes and checks initial and redirected URL syntax
 for HTTPS on the normal TLS port. It rejects literal IPs, credentials and

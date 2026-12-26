@@ -3,14 +3,18 @@ import AppKit
 import SwiftUI
 import UpdateSources
 
+private let menuCountKey = "showMenuCount"
+
 @main
 struct MatoiApp: App {
+    @StateObject private var model = Inventory()
+    @AppStorage(menuCountKey) private var showMenuCount = true
     @State private var focusRequest = 0
     @NSApplicationDelegateAdaptor(Lifecycle.self) private var delegate
 
     var body: some Scene {
         Window("Matoi", id: "main") {
-            Dashboard(focusRequest: focusRequest)
+            Dashboard(model: model, showMenuCount: $showMenuCount, focusRequest: focusRequest)
         }
         .defaultSize(width: 820, height: 600)
         .windowResizability(.contentMinSize)
@@ -19,18 +23,65 @@ struct MatoiApp: App {
                 Button(tr("Find an app", "アプリを検索")) { focusRequest += 1 }.keyboardShortcut("f")
             }
         }
+
+        let count = MenuCount(rows: model.rows, busy: model.busy, lastCheck: model.lastCheck)
+        MenuBarExtra(isInserted: $showMenuCount) {
+            UpdateMenu(model: model, count: count)
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "arrow.up.circle")
+                Text(verbatim: count.badge).monospacedDigit()
+            }
+            .accessibilityLabel("Matoi · \(Group.updates.title) \(count.badge)")
+        }
     }
 }
 
 final class Lifecycle: NSObject, NSApplicationDelegate {
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        !(UserDefaults.standard.object(forKey: menuCountKey) as? Bool ?? true)
+    }
+}
+
+private struct UpdateMenu: View {
+    @ObservedObject var model: Inventory
+    let count: MenuCount
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        if model.busy {
+            Text(tr("Checking…", "確認中…"))
+        } else if let date = model.lastCheck {
+            Text(tr("Last checked  ", "最終確認  ") + date.formatted(date: .abbreviated, time: .shortened))
+            Text("\(Group.updates.title) \(count.badge)   ·   \(Group.unknown.title) \(count.unverified)")
+        } else {
+            Text(tr("Not checked", "未確認"))
+        }
+        Divider()
+        let showUpdates = !model.busy && model.lastCheck != nil && count.updates > 0
+        Button(showUpdates ? tr("Show updates", "更新ありを表示") : tr("Open Matoi", "Matoi を開く")) {
+            model.search = ""
+            model.group = showUpdates ? .updates : .all
+            openWindow(id: "main")
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        if model.busy {
+            Button(tr("Stop", "中止")) { model.stop() }
+        } else {
+            Button(tr("Check for updates", "更新を確認")) {
+                model.group = .all
+                model.refresh(online: true)
+            }
+        }
+        Divider()
+        Button(tr("Quit Matoi", "Matoi を終了")) { NSApp.terminate(nil) }
+    }
 }
 
 struct Dashboard: View {
+    @ObservedObject var model: Inventory
+    @Binding var showMenuCount: Bool
     let focusRequest: Int
-    @StateObject private var model = Inventory()
-    @State private var group = Group.all
-    @State private var search = ""
     @State private var showInfo = false
     @State private var launchFailed = false
     @AppStorage("checkAtLaunch") private var checkAtLaunch = false
@@ -46,8 +97,7 @@ struct Dashboard: View {
             footer
         }
         .frame(minWidth: 710, minHeight: 420)
-        .onAppear { model.refresh(online: checkAtLaunch) }
-        .onDisappear { model.stop() }
+        .onAppear { model.startIfNeeded(online: checkAtLaunch) }
         .alert(tr("Couldn’t open this app", "アプリを開けませんでした"), isPresented: $launchFailed) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -79,7 +129,7 @@ struct Dashboard: View {
                 Button(tr("Stop", "中止")) { model.stop() }.keyboardShortcut(.cancelAction)
             } else {
                 Button {
-                    group = .all
+                    model.group = .all
                     model.refresh(online: true)
                 } label: {
                     Label(tr("Check for updates", "更新を確認"), systemImage: "arrow.clockwise")
@@ -92,7 +142,7 @@ struct Dashboard: View {
 
     private var controls: some View {
         HStack {
-            Picker(tr("Show", "絞り込み"), selection: $group) {
+            Picker(tr("Show", "絞り込み"), selection: $model.group) {
                 ForEach(Group.allCases, id: \.self) { filter in
                     Text("\(filter.title)  \(model.count(filter))").tag(filter)
                 }
@@ -101,10 +151,10 @@ struct Dashboard: View {
             Spacer()
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField(tr("Find an app", "アプリを検索"), text: $search)
+                TextField(tr("Find an app", "アプリを検索"), text: $model.search)
                     .textFieldStyle(.plain).focused($searching)
-                if !search.isEmpty {
-                    Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
+                if !model.search.isEmpty {
+                    Button { model.search = "" } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.plain).accessibilityLabel(tr("Clear", "消去"))
                 }
             }
@@ -117,7 +167,7 @@ struct Dashboard: View {
     }
 
     private var results: some View {
-        let items = model.filtered(group, search: search)
+        let items = model.filtered(model.group, search: model.search)
         return List(items) { row in
             AppLine(row: row) {
                 Task {
@@ -141,7 +191,7 @@ struct Dashboard: View {
         .overlay {
             if items.isEmpty {
                 VStack(spacing: 10) {
-                    Image(systemName: search.isEmpty ? "square.stack" : "magnifyingglass")
+                    Image(systemName: model.search.isEmpty ? "square.stack" : "magnifyingglass")
                         .font(.largeTitle).foregroundStyle(.secondary)
                     Text(emptyMessage).foregroundStyle(.secondary)
                 }
@@ -151,10 +201,10 @@ struct Dashboard: View {
 
     private var emptyMessage: String {
         if model.busy { return tr("Checking…", "確認中…") }
-        if !search.isEmpty { return tr("No matching apps", "該当するアプリがありません") }
+        if !model.search.isEmpty { return tr("No matching apps", "該当するアプリがありません") }
         if model.rows.isEmpty { return tr("No apps found", "アプリが見つかりません") }
         if model.lastCheck == nil { return tr("Run a check to see results", "「更新を確認」を押してください") }
-        return group == .updates ? tr("No confirmed updates", "確認できた更新はありません") :
+        return model.group == .updates ? tr("No confirmed updates", "確認できた更新はありません") :
             tr("No unverified apps", "未確認のアプリはありません")
     }
 
@@ -162,6 +212,10 @@ struct Dashboard: View {
         HStack(spacing: 10) {
             Toggle(tr("Check on launch", "起動時に更新を確認"), isOn: $checkAtLaunch)
                 .toggleStyle(.checkbox)
+            Toggle(tr("Menu bar count", "メニューバーに件数を表示"), isOn: $showMenuCount)
+                .toggleStyle(.checkbox)
+                .help(tr("Keep Matoi open when you close the window. Quit with ⌘Q.",
+                         "ウインドウを閉じても Matoi を実行します。終了するには ⌘Q を押します。"))
             Spacer()
             if !model.unreadableRoots.isEmpty {
                 Label(tr("Some folders unavailable", "一部のフォルダにアクセスできません"), systemImage: "exclamationmark.triangle")
@@ -181,8 +235,8 @@ struct Dashboard: View {
                     }
                     Text(tr("Scan notices  ", "検出時の注意事項  ") + String(model.skipped))
                         .foregroundStyle(.secondary)
-                    Text(tr("A check may send App Store bundle IDs to Apple, cask names to Homebrew and feed requests to app publishers. No background checks or installers.",
-                            "更新確認時には、App Store アプリの識別子を Apple に、Cask 名を Homebrew に送り、各アプリの更新元に問い合わせます。常駐やインストールは行いません。"))
+                    Text(tr("A check may send App Store bundle IDs to Apple, cask names to Homebrew and feed requests to app publishers. No scheduled checks or installers.",
+                            "更新確認時には、App Store アプリの識別子を Apple に、Cask 名を Homebrew に送り、各アプリの更新元に問い合わせます。定期確認やインストールは行いません。"))
                     Text(tr("A version match does not verify a download. Use the app or App Store to update.",
                             "バージョンの比較だけでは配布物の安全性は保証できません。更新は各アプリか App Store で行ってください。"))
                 }

@@ -105,6 +105,25 @@ enum MatoiChecks {
         guard case .refused(.offline) = results[2].result else { preconditionFailure("offline result missing") }
         row.outcome = results[0]
         precondition(row.group == .updates && row.nextVersion == "2.0" && row.storePage == nil)
+        // Only completed checks with a verifiable result may display a number.
+        let now = Date()
+        var failed = Row(local)
+        failed.outcome = results[2]
+        var uncertain = Row(local)
+        uncertain.outcome = AppCheckOutcome(app: safeApp, teamID: nil, source: results[0].source,
+            lowConfidence: true, installable: false, result: results[0].result)
+        var current = Row(local)
+        current.outcome = AppCheckOutcome(app: safeApp, teamID: nil, source: results[0].source,
+            lowConfidence: false, installable: false, result: .upToDate)
+        precondition(MenuCount(rows: [], busy: false, lastCheck: now).badge == "–")
+        precondition(MenuCount(rows: [row], busy: false, lastCheck: nil).badge == "–")
+        precondition(MenuCount(rows: [row], busy: true, lastCheck: nil).badge == "…")
+        precondition(MenuCount(rows: [failed, uncertain], busy: false, lastCheck: now).badge == "–")
+        precondition(MenuCount(rows: [current, failed], busy: false, lastCheck: now).badge == "0")
+        let summary = MenuCount(rows: [row, current, failed, uncertain], busy: false, lastCheck: now)
+        precondition(summary.badge == "1" && summary.updates == 1 && summary.unverified == 2)
+        precondition(MenuCount(rows: Array(repeating: row, count: 12), busy: false, lastCheck: now).badge == "12")
+
         try fileManager.moveItem(at: safe, to: base.appendingPathComponent("Moved.app"))
         precondition(!row.stillPresent())
         precondition(fetcher.requests.allSatisfy { $0.hasPrefix("https://") })

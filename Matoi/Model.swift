@@ -120,6 +120,25 @@ struct Row: Identifiable, Sendable {
     }
 }
 
+// Count the full inventory, independent of the window's filter and search.
+struct MenuCount {
+    let badge: String
+    let unverified: Int
+    let updates: Int
+
+    init(rows: [Row], busy: Bool, lastCheck: Date?) {
+        unverified = rows.filter { $0.group == .unknown }.count
+        updates = rows.filter { $0.group == .updates }.count
+        if busy {
+            badge = "…"
+        } else if lastCheck == nil || unverified == rows.count {
+            badge = "–"
+        } else {
+            badge = String(updates)
+        }
+    }
+}
+
 @MainActor
 final class Inventory: ObservableObject {
     @Published private(set) var rows: [Row] = []
@@ -127,6 +146,9 @@ final class Inventory: ObservableObject {
     @Published private(set) var lastCheck: Date?
     @Published private(set) var skipped = 0
     @Published private(set) var unreadableRoots = [String]()
+    @Published var group = Group.all
+    @Published var search = ""
+    private var started = false
     private let scanner = LocalApplicationInventory()
     private var task: Task<Void, Never>?
 
@@ -140,6 +162,12 @@ final class Inventory: ObservableObject {
                 row.app.name.localizedCaseInsensitiveContains(search) ||
                 row.source.localizedCaseInsensitiveContains(search))
         }
+    }
+
+    func startIfNeeded(online: Bool) {
+        guard !started else { return }
+        started = true
+        refresh(online: online)
     }
 
     func stop() {
