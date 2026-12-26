@@ -1,3 +1,4 @@
+// Modified for Matoi on 2026-12-26. See NOTICE (GPL-3.0-only).
 import Foundation
 import CryptoKit
 
@@ -90,13 +91,30 @@ public struct UpdateChecker: Sendable {
     private var builtIn: [String: UpdateSource]
     /// Bundle IDs the curated catalogue says have no update of their own.
     private var builtInNoSource: Set<String> = []
+    #if !MATOI
     /// When set, each check first asks it for the curated catalogue, which then replaces `builtIn`.
     private let curated: (any CuratedCatalogueProviding)?
+    #endif
     private let environment: HostEnvironment
     private let teamID: @Sendable (String) -> String?
     private let concurrency: Int
     private let storeCountry: String
 
+    #if MATOI
+    /// The read-only GUI only needs the compiled feed map and installed metadata.
+    public init(fetcher: any HTTPFetching, caskIndex: any CaskIndexProviding,
+                builtIn: [String: UpdateSource] = BuiltInCatalogue.feeds, environment: HostEnvironment = .current,
+                concurrency: Int = FetchLimits.concurrency, storeCountry: String? = nil) {
+        self.fetcher = fetcher
+        self.caskIndex = caskIndex
+        self.catalogue = .empty
+        self.builtIn = builtIn
+        self.environment = environment
+        self.teamID = { _ in nil }
+        self.concurrency = max(1, concurrency)
+        self.storeCountry = storeCountry ?? AppStoreResolver.country()
+    }
+    #else
     public init(fetcher: any HTTPFetching, caskIndex: any CaskIndexProviding, catalogue: UserCatalogue = .empty,
                 builtIn: [String: UpdateSource] = BuiltInCatalogue.feeds, environment: HostEnvironment = .current,
                 teamID: @escaping @Sendable (String) -> String? = { CodeSigningIdentity.teamID(ofBundleAt: URL(fileURLWithPath: $0)) },
@@ -106,6 +124,8 @@ public struct UpdateChecker: Sendable {
         self.environment = environment; self.teamID = teamID; self.concurrency = max(1, concurrency)
         self.storeCountry = storeCountry ?? AppStoreResolver.country()
     }
+
+    #endif
 
     private enum Decision { case source(UpdateSource, lowConfidence: Bool = false), none(NoSourceReason?), refused(RefusalReason) }
 
@@ -129,6 +149,7 @@ public struct UpdateChecker: Sendable {
         return false
     }
 
+    #if !MATOI
     /// This checker with the curated catalogue applied, when there is a provider; otherwise unchanged.
     private func withCurated() async -> UpdateChecker {
         guard let curated else { return self }
@@ -139,6 +160,8 @@ public struct UpdateChecker: Sendable {
         return copy
     }
 
+    #endif
+
     /// The curated catalogue says this app has no update of its own, and the user's catalogue says nothing about it.
     private func updatedElsewhere(_ app: InstalledApp) -> Bool {
         guard let id = app.bundleID, catalogue.entries[id] == nil else { return false }
@@ -147,12 +170,16 @@ public struct UpdateChecker: Sendable {
 
     /// Results are in input order. Apps ignored by the catalogue are omitted, unless `includeIgnored` is set: then each
     /// comes back as a `.noSource` outcome with reason `.ignored`, still without any lookup or request.
-    public func check(_ apps: [InstalledApp], includeIgnored: Bool = false) async -> [AppCheckOutcome] {
-        if curated != nil { return await withCurated().checkResolved(apps, includeIgnored: includeIgnored) }
-        return await checkResolved(apps, includeIgnored: includeIgnored)
+    public func check(_ apps: [InstalledApp], includeIgnored: Bool = false,
+                      onResult: (@Sendable (AppCheckOutcome) async -> Void)? = nil) async -> [AppCheckOutcome] {
+        #if !MATOI
+        if curated != nil { return await withCurated().checkResolved(apps, includeIgnored: includeIgnored, onResult: onResult) }
+        #endif
+        return await checkResolved(apps, includeIgnored: includeIgnored, onResult: onResult)
     }
 
-    private func checkResolved(_ apps: [InstalledApp], includeIgnored: Bool) async -> [AppCheckOutcome] {
+    private func checkResolved(_ apps: [InstalledApp], includeIgnored: Bool,
+                               onResult: (@Sendable (AppCheckOutcome) async -> Void)?) async -> [AppCheckOutcome] {
         let work = includeIgnored ? apps : apps.filter { !isIgnored($0) }
         let siblings = Set(work.compactMap(\.bundleID))
         // One batched lookup for every App Store app (bundle IDs go to Apple only).
@@ -163,7 +190,7 @@ public struct UpdateChecker: Sendable {
         await withTaskGroup(of: (Int, AppCheckOutcome).self) { group in
             var next = 0
             func launch() {
-                guard next < work.count else { return }
+                guard next < work.count, !Task.isCancelled else { return }
                 let index = next, app = work[index]
                 next += 1
                 group.addTask { (index, await self.checkOne(app, siblings: siblings, store: store, trace: nil)) }
@@ -171,12 +198,14 @@ public struct UpdateChecker: Sendable {
             for _ in 0..<min(concurrency, work.count) { launch() }
             while let (index, outcome) = await group.next() {
                 results[index] = outcome
+                if !Task.isCancelled { await onResult?(outcome) }
                 launch()
             }
         }
         return results.compactMap { $0 }
     }
 
+    #if !MATOI
     public func checkOne(_ app: InstalledApp) async -> AppCheckOutcome {
         await withCurated().checkOne(app, siblings: [], store: nil, trace: nil)
     }
@@ -198,6 +227,8 @@ public struct UpdateChecker: Sendable {
         case .refused(let reason): return "refused: \(reason.message)"
         }
     }
+
+    #endif
 
     private func checkOne(_ app: InstalledApp, siblings: Set<String>, store: Result<AppStoreLookup, RefusalReason>?,
                           trace: ExplainTrace?) async -> AppCheckOutcome {
@@ -350,8 +381,12 @@ public struct UpdateChecker: Sendable {
             return none
         case .failure(let reason):
             trace?.add("Homebrew: cask index unavailable (\(reason.message))")
+            #if MATOI
+            return .refused(reason)
+            #else
             // The index being unreachable must not turn "no other source" into a hard failure for every app.
             return none
+            #endif
         }
     }
 
@@ -363,6 +398,7 @@ public struct UpdateChecker: Sendable {
 
 }
 
+#if !MATOI
 /// One row of `patched check` output, with a stable JSON shape (all keys always present).
 public struct CheckReportRow: Encodable, Sendable, Equatable {
     public let name, path: String
@@ -437,3 +473,4 @@ public struct CheckReportRow: Encodable, Sendable, Equatable {
         return try encoder.encode(outcomes.map(CheckReportRow.init))
     }
 }
+#endif

@@ -1,3 +1,4 @@
+// Modified for Matoi on 2026-12-26. See NOTICE (GPL-3.0-only).
 import Foundation
 import Darwin
 import UpdateSources
@@ -41,6 +42,9 @@ public actor LocalApplicationInventory {
 private enum InventoryFailure: Error, Equatable { case absent, unsafe, unreadable, changed }
 private enum InventoryIO {
     static let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+    #if MATOI
+    static let rootFlags = O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY
+    #endif
     static let fileFlags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
     static func home() -> String? {
         // Account database lookup uses the effective principal, never environment HOME.
@@ -115,6 +119,15 @@ private final class InventoryDirectory {
     deinit { close(fd) }
     static func absolute(_ path: String) throws -> InventoryDirectory {
         let parts = try InventoryIO.components(path)
+        #if MATOI
+        // The sandbox can read ~/Applications, but not enumerate /Users or the home
+        // directory. Open the entire root atomically without following any symlink.
+        let fd = Darwin.open(path, InventoryIO.rootFlags)
+        guard fd >= 0 else { throw errno == ENOENT ? InventoryFailure.absent : InventoryFailure.unreadable }
+        var value = stat()
+        guard fstat(fd, &value) == 0 else { close(fd); throw InventoryFailure.unreadable }
+        return InventoryDirectory(fd: fd, captured: value, parent: nil, name: parts.last ?? "", path: path)
+        #else
         let fd = Darwin.open("/", InventoryIO.directoryFlags)
         guard fd >= 0 else { throw InventoryFailure.unreadable }
         var value = stat()
@@ -122,6 +135,7 @@ private final class InventoryDirectory {
         var current = InventoryDirectory(fd: fd, captured: value, parent: nil, name: "", path: "")
         for name in parts { current = try current.child(name) }
         return current
+        #endif
     }
     func confirm() throws {
         if let parent {
@@ -129,7 +143,15 @@ private final class InventoryDirectory {
             try InventoryIO.confirm(fd, captured, parent: parent.fd, name: name)
         } else {
             var held = stat(), named = stat()
-            guard fstat(fd, &held) == 0, lstat("/", &named) == 0,
+            #if MATOI
+            let check = Darwin.open(path, InventoryIO.rootFlags)
+            guard check >= 0 else { throw InventoryFailure.changed }
+            defer { close(check) }
+            let result = fstat(check, &named)
+            #else
+            let result = lstat("/", &named)
+            #endif
+            guard fstat(fd, &held) == 0, result == 0,
                   InventoryIO.stable(captured, held), InventoryIO.stable(held, named) else { throw InventoryFailure.changed }
         }
     }
@@ -431,8 +453,10 @@ private struct InventoryScan {
             try contents.confirm()
             try InventoryIO.confirm(fd, before, parent: contents.fd, name: "Info.plist")
             (config, configDisposition) = electronConfig(contents, applicationPath: bundle.path)
+            #if !MATOI
             (product, productDisposition) = productJSON(contents, applicationPath: bundle.path)
             installedIcon = icon(dictionary["CFBundleIconFile"], contents: contents, applicationPath: bundle.path)
+            #endif
             // Optional vendor-file failure is independent, but no claim survives
             // a changed plist or application namespace during these observations.
             try contents.confirm()

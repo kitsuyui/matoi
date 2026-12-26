@@ -1,3 +1,4 @@
+// Modified for Matoi on 2026-12-26. See NOTICE (GPL-3.0-only).
 import Foundation
 
 public enum FetchLimits {
@@ -69,18 +70,73 @@ public enum HTTPSRedirectPolicy {
     }
 }
 
+#if MATOI
+/// Limits metadata requests to HTTPS DNS names on the standard TLS port.
+/// This validates URL syntax only. It cannot establish where DNS resolves.
+public enum MatoiNetworkPolicy {
+    public static func allows(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              components.user == nil, components.password == nil,
+              url.port == nil || url.port == 443,
+              let rawHost = components.host
+        else { return false }
+
+        let host = rawHost.lowercased()
+        guard host != "localhost", !host.hasSuffix(".local"), !host.hasSuffix(".localhost"),
+              !host.hasSuffix(".internal"), !host.hasSuffix(".home.arpa"), host.utf8.count <= 253,
+              !host.isEmpty, !host.contains(":") else { return false }
+        guard !host.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || $0 == 46 }) else { return false }
+
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count > 1, let suffix = labels.last,
+              suffix.utf8.allSatisfy({ (97...122).contains($0) }) else { return false }
+        return labels.allSatisfy { label in
+            guard !label.isEmpty, label.utf8.count <= 63,
+                  label.first != "-", label.last != "-" else { return false }
+            return label.utf8.allSatisfy { byte in
+                (byte >= 97 && byte <= 122) ||
+                (byte >= 48 && byte <= 57) || byte == 45
+            }
+        }
+    }
+}
+#endif
+
 final class HTTPSOnlyRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let allowedHosts: Set<String>?
     init(allowedHosts: Set<String>? = nil) { self.allowedHosts = allowedHosts }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(HTTPSRedirectPolicy.decide(request, allowedHosts: allowedHosts))
+        let proposed = HTTPSRedirectPolicy.decide(request, allowedHosts: allowedHosts)
+        #if MATOI
+        guard let proposed, let url = proposed.url, MatoiNetworkPolicy.allows(url) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(proposed)
+        #else
+        completionHandler(proposed)
+        #endif
     }
+
+    #if MATOI
+    func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        // Leave server trust evaluation to the OS. Supply no passwords or client identity.
+        let trust = challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust
+        completionHandler(trust ? .performDefaultHandling : .cancelAuthenticationChallenge, nil)
+    }
+    #endif
 }
 
 /// https-only, ephemeral (no cache, no cookies), size-capped fetcher with a generic User-Agent.
 public struct URLSessionFetcher: HTTPFetching {
+    #if MATOI
+    public static let userAgent = "Matoi"
+    #else
     public static let userAgent = "Patched"
+    #endif
     private let session: URLSession
 
     public init() { self.init(configuration: .ephemeral) }
@@ -92,6 +148,9 @@ public struct URLSessionFetcher: HTTPFetching {
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
+        #if MATOI
+        config.urlCredentialStorage = nil
+        #endif
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpAdditionalHeaders = ["User-Agent": Self.userAgent]
@@ -104,8 +163,19 @@ public struct URLSessionFetcher: HTTPFetching {
 
     public func fetch(_ url: URL, maxBytes: Int, accept: String?, userAgent: String?, allowedRedirectHosts: Set<String>?) async throws -> Data {
         guard url.isHTTPS else { throw FetchError.insecureScheme(url.absoluteString) }
+        #if MATOI
+        try Task.checkCancellation()
+        // A lookup includes a batch of bundle IDs. Do not redirect it to another host.
+        let allowedRedirectHosts: Set<String>? = url.host?.lowercased() == "itunes.apple.com"
+            ? ["itunes.apple.com"] : allowedRedirectHosts
+        guard MatoiNetworkPolicy.allows(url) else { throw FetchError.insecureScheme(url.absoluteString) }
+        #endif
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: FetchLimits.timeout)
+        #if MATOI
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        #else
         request.setValue(userAgent ?? Self.userAgent, forHTTPHeaderField: "User-Agent")
+        #endif
         if let accept { request.setValue(accept, forHTTPHeaderField: "Accept") }
         do {
             let (bytes, response) = try await session.bytes(for: request, delegate: HTTPSOnlyRedirectGuard(allowedHosts: allowedRedirectHosts))

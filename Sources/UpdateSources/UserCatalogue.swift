@@ -1,3 +1,4 @@
+// Modified for Matoi on 2026-12-26. See NOTICE (GPL-3.0-only).
 import Foundation
 
 public struct CatalogueError: Error, Equatable, CustomStringConvertible {
@@ -15,6 +16,7 @@ public struct UserCatalogue: Sendable, Equatable {
 
     public init(entries: [String: Entry]) { self.entries = entries }
 
+    #if !MATOI
     public static var defaultURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Patched/Updater/catalogue.json")
@@ -93,4 +95,5 @@ public struct UserCatalogue: Sendable, Equatable {
             return kind == "sparkle" ? .sparkle(feed: url) : .electron(feed: url)
         }
     }
+    #endif
 }

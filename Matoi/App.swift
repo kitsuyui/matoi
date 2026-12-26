@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import AppKit
+import SwiftUI
+import UpdateSources
+
+@main
+struct MatoiApp: App {
+    @State private var focusRequest = 0
+    @NSApplicationDelegateAdaptor(Lifecycle.self) private var delegate
+
+    var body: some Scene {
+        Window("Matoi", id: "main") {
+            Dashboard(focusRequest: focusRequest)
+        }
+        .defaultSize(width: 820, height: 600)
+        .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(after: .textEditing) {
+                Button(tr("Find an app", "アプリを検索")) { focusRequest += 1 }.keyboardShortcut("f")
+            }
+        }
+    }
+}
+
+final class Lifecycle: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+}
+
+struct Dashboard: View {
+    let focusRequest: Int
+    @StateObject private var model = Inventory()
+    @State private var group = Group.all
+    @State private var search = ""
+    @State private var showInfo = false
+    @State private var launchFailed = false
+    @AppStorage("checkAtLaunch") private var checkAtLaunch = false
+    @FocusState private var searching: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            controls
+            Divider()
+            results
+            Divider()
+            footer
+        }
+        .frame(minWidth: 710, minHeight: 420)
+        .onAppear { model.refresh(online: checkAtLaunch) }
+        .onDisappear { model.stop() }
+        .alert(tr("Couldn’t open this app", "アプリを開けませんでした"), isPresented: $launchFailed) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(tr("It may have moved or changed. Refresh the list or open it in Finder.",
+                    "アプリが移動または変更された可能性があります。一覧を更新するか、Finder で確認してください。"))
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable().frame(width: 52, height: 52).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(tr("App updates", "アプリの更新")).font(.title2.bold())
+                if model.busy {
+                    Text(tr("Checking…", "確認中…") + "  \(model.checked) / \(model.candidates)")
+                        .monospacedDigit().foregroundStyle(.secondary)
+                } else if let date = model.lastCheck {
+                    Text(tr("Last checked  ", "最終確認  ") + date.formatted(date: .omitted, time: .standard))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(tr("Check for updates, then update in each app.", "更新の確認後、各アプリで更新できます。"))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            if model.busy {
+                ProgressView().controlSize(.small)
+                Button(tr("Stop", "中止")) { model.stop() }.keyboardShortcut(.cancelAction)
+            } else {
+                Button {
+                    group = .all
+                    model.refresh(online: true)
+                } label: {
+                    Label(tr("Check for updates", "更新を確認"), systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut("r")
+            }
+        }
+        .padding(.horizontal, 18).padding(.top, 14).padding(.bottom, 12)
+    }
+
+    private var controls: some View {
+        HStack {
+            Picker(tr("Show", "絞り込み"), selection: $group) {
+                ForEach(Group.allCases, id: \.self) { filter in
+                    Text("\(filter.title)  \(model.count(filter))").tag(filter)
+                }
+            }
+            .labelsHidden().pickerStyle(.segmented).frame(maxWidth: 364)
+            Spacer()
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField(tr("Find an app", "アプリを検索"), text: $search)
+                    .textFieldStyle(.plain).focused($searching)
+                if !search.isEmpty {
+                    Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).accessibilityLabel(tr("Clear", "消去"))
+                }
+            }
+            .padding(.horizontal, 8).padding(.vertical, 5).frame(width: 195)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
+            .overlay(RoundedRectangle(cornerRadius: 7).stroke(searching ? Color.accentColor : .clear))
+            .onChange(of: focusRequest) { _ in searching = true }
+        }
+        .padding(.horizontal, 20).padding(.bottom, 14)
+    }
+
+    private var results: some View {
+        let items = model.filtered(group, search: search)
+        return List(items) { row in
+            AppLine(row: row) {
+                Task {
+                    do {
+                        // No URL or command supplied by a publisher is ever opened.
+                        let config = NSWorkspace.OpenConfiguration()
+                        if let page = row.storePage {
+                            let store = URL(fileURLWithPath: "/System/Applications/App Store.app")
+                            _ = try await NSWorkspace.shared.open([page], withApplicationAt: store, configuration: config)
+                        } else if row.stillPresent() {
+                            _ = try await NSWorkspace.shared.openApplication(at: row.url, configuration: config)
+                        } else {
+                            launchFailed = true
+                        }
+                    } catch { launchFailed = true }
+                }
+            }
+            .listRowInsets(EdgeInsets(top: 7, leading: 20, bottom: 7, trailing: 20))
+        }
+        .listStyle(.plain)
+        .overlay {
+            if items.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: search.isEmpty ? "square.stack" : "magnifyingglass")
+                        .font(.largeTitle).foregroundStyle(.secondary)
+                    Text(emptyMessage).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var emptyMessage: String {
+        if model.busy { return tr("Checking…", "確認中…") }
+        if !search.isEmpty { return tr("No matching apps", "該当するアプリがありません") }
+        if model.rows.isEmpty { return tr("No apps found", "アプリが見つかりません") }
+        if model.lastCheck == nil { return tr("Run a check to see results", "「更新を確認」を押してください") }
+        return group == .updates ? tr("No confirmed updates", "確認できた更新はありません") :
+            tr("No unverified apps", "未確認のアプリはありません")
+    }
+
+    private var footer: some View {
+        HStack(spacing: 10) {
+            Toggle(tr("Check on launch", "起動時に更新を確認"), isOn: $checkAtLaunch)
+                .toggleStyle(.checkbox)
+            Spacer()
+            if !model.unreadableRoots.isEmpty {
+                Label(tr("Some folders unavailable", "一部のフォルダにアクセスできません"), systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            }
+            Button { showInfo.toggle() } label: {
+                Label(tr("Scan & privacy", "検出と通信の詳細"), systemImage: "hand.raised")
+            }
+            .popover(isPresented: $showInfo) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(tr("How checks work", "更新確認の仕組み")).font(.headline)
+                    Text(tr("Reads /Applications and ~/Applications. Links, unreadable items and deeply nested folders may be skipped.",
+                            "/Applications と ~/Applications を読み取ります。リンクや読み取れない項目、深い階層はスキップする場合があります。"))
+                    if !model.unreadableRoots.isEmpty {
+                        Text(tr("Unavailable  ", "読み取り不可  ") + model.unreadableRoots.joined(separator: ", "))
+                            .foregroundStyle(.orange)
+                    }
+                    Text(tr("Scan notices  ", "検出時の注意事項  ") + String(model.skipped))
+                        .foregroundStyle(.secondary)
+                    Text(tr("A check may send App Store bundle IDs to Apple, cask names to Homebrew and feed requests to app publishers. No background checks or installers.",
+                            "更新確認時には、App Store アプリの識別子を Apple に、Cask 名を Homebrew に送り、各アプリの更新元に問い合わせます。常駐やインストールは行いません。"))
+                    Text(tr("A version match does not verify a download. Use the app or App Store to update.",
+                            "バージョンの比較だけでは配布物の安全性は保証できません。更新は各アプリか App Store で行ってください。"))
+                }
+                .fixedSize(horizontal: false, vertical: true).frame(width: 310).padding(18)
+                .textSelection(.enabled)
+            }
+        }
+        .font(.callout).padding(.horizontal, 20).padding(.vertical, 11)
+    }
+}
+
+private struct AppLine: View {
+    let row: Row
+    let action: () -> Void
+    @State private var icon: NSImage?
+
+    private var tint: Color {
+        switch row.group {
+        case .updates: .accentColor
+        case .all: .green
+        case .unknown: row.outcome == nil ? .secondary : .orange
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if let icon {
+                Image(nsImage: icon).resizable().frame(width: 36, height: 36).accessibilityHidden(true)
+            } else {
+                Image(systemName: "app").font(.title).frame(width: 36, height: 36)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: row.name).font(.body.weight(.medium)).truncationMode(.middle)
+                Text(verbatim: row.source).font(.caption).foregroundStyle(.secondary).truncationMode(.middle)
+            }
+            .frame(minWidth: 130, maxWidth: .infinity, alignment: .leading).help(row.id)
+            VStack(alignment: .trailing, spacing: 3) {
+                Text(verbatim: row.version).foregroundStyle(.secondary)
+                if let next = row.nextVersion {
+                    Text(verbatim: "→ " + next).fontWeight(.semibold).foregroundStyle(tint)
+                }
+            }
+            .monospacedDigit().frame(width: 148, alignment: .trailing)
+            .help([row.version, row.nextVersion].compactMap { $0 }.joined(separator: " → "))
+            Text(row.status).font(.callout.weight(.medium)).foregroundStyle(tint)
+                .frame(width: 126, alignment: .trailing).help(row.status)
+            Button(action: action) {
+                Text(row.storePage == nil ? tr("Open", "開く") : "App Store").frame(width: 72)
+            }
+            .buttonStyle(.bordered).disabled(!row.readable)
+            .help(row.storePage == nil ? row.id : tr("Open in App Store", "App Store で表示"))
+        }
+        .lineLimit(1)
+        .onAppear { icon = NSWorkspace.shared.icon(forFile: row.id) }
+        .contextMenu {
+            Button(tr("Show in Finder", "Finder で表示")) {
+                NSWorkspace.shared.activateFileViewerSelecting([row.url])
+            }
+        }
+    }
+}

@@ -17,3 +17,7 @@ The repository also contains synthetic, modified Installomator test fixture
 labels. Their snapshot manifest attributes them to Installomator contributors
 and identifies them as Apache-2.0 material; see
 Fixtures/InstallomatorDiscovery/snapshot-manifest.json.
+
+Matoi is an independent modified version of Patched 0.6.7.
+Changes dated 2026-12-26 include a new sandboxed GUI, icon, build process,
+restricted metadata client, inventory adaptation and offline checks.
