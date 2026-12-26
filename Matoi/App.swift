@@ -43,6 +43,19 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
     }
 }
 
+private struct CheckPicker: View {
+    @Binding var selection: CheckSchedule
+
+    var body: some View {
+        Picker(tr("Schedule", "自動確認"), selection: $selection) {
+            ForEach(CheckSchedule.allCases, id: \.self) { schedule in
+                Text(schedule.title).tag(schedule)
+            }
+        }
+        .pickerStyle(.menu)
+    }
+}
+
 private struct UpdateMenu: View {
     @ObservedObject var model: Inventory
     let count: MenuCount
@@ -57,6 +70,9 @@ private struct UpdateMenu: View {
         } else {
             Text(tr("Not checked", "未確認"))
         }
+        if let next = model.nextCheck {
+            Text(tr("Next check  ", "次回確認  ") + next.formatted(date: .abbreviated, time: .shortened))
+        }
         Divider()
         let showUpdates = !model.busy && model.lastCheck != nil && count.updates > 0
         Button(showUpdates ? tr("Show updates", "更新ありを表示") : tr("Open Matoi", "Matoi を開く")) {
@@ -70,9 +86,10 @@ private struct UpdateMenu: View {
         } else {
             Button(tr("Check for updates", "更新を確認")) {
                 model.group = .all
-                model.refresh(online: true)
+                model.refresh()
             }
         }
+        CheckPicker(selection: $model.schedule)
         Divider()
         Button(tr("Quit Matoi", "Matoi を終了")) { NSApp.terminate(nil) }
     }
@@ -84,7 +101,6 @@ struct Dashboard: View {
     let focusRequest: Int
     @State private var showInfo = false
     @State private var launchFailed = false
-    @AppStorage("checkAtLaunch") private var checkAtLaunch = false
     @FocusState private var searching: Bool
 
     var body: some View {
@@ -97,7 +113,6 @@ struct Dashboard: View {
             footer
         }
         .frame(minWidth: 710, minHeight: 420)
-        .onAppear { model.startIfNeeded(online: checkAtLaunch) }
         .alert(tr("Couldn’t open this app", "アプリを開けませんでした"), isPresented: $launchFailed) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -116,7 +131,7 @@ struct Dashboard: View {
                     Text(tr("Checking…", "確認中…") + "  \(model.checked) / \(model.candidates)")
                         .monospacedDigit().foregroundStyle(.secondary)
                 } else if let date = model.lastCheck {
-                    Text(tr("Last checked  ", "最終確認  ") + date.formatted(date: .omitted, time: .standard))
+                    Text(tr("Last checked  ", "最終確認  ") + date.formatted(date: .abbreviated, time: .shortened))
                         .foregroundStyle(.secondary)
                 } else {
                     Text(tr("Check for updates, then update in each app.", "更新の確認後、各アプリで更新できます。"))
@@ -130,7 +145,7 @@ struct Dashboard: View {
             } else {
                 Button {
                     model.group = .all
-                    model.refresh(online: true)
+                    model.refresh()
                 } label: {
                     Label(tr("Check for updates", "更新を確認"), systemImage: "arrow.clockwise")
                 }
@@ -210,16 +225,19 @@ struct Dashboard: View {
 
     private var footer: some View {
         HStack(spacing: 10) {
-            Toggle(tr("Check on launch", "起動時に更新を確認"), isOn: $checkAtLaunch)
-                .toggleStyle(.checkbox)
+            CheckPicker(selection: $model.schedule)
+                .fixedSize()
+                .help(tr("Automatic checks run only while Matoi is running. See Scan & privacy for details.",
+                         "Matoi の実行中だけ自動確認します。通信先は「検出と通信の詳細」で確認できます。"))
             Toggle(tr("Menu bar count", "メニューバーに件数を表示"), isOn: $showMenuCount)
                 .toggleStyle(.checkbox)
                 .help(tr("Keep Matoi open when you close the window. Quit with ⌘Q.",
                          "ウインドウを閉じても Matoi を実行します。終了するには ⌘Q を押します。"))
             Spacer()
             if !model.unreadableRoots.isEmpty {
-                Label(tr("Some folders unavailable", "一部のフォルダにアクセスできません"), systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.orange)
+                let warning = tr("Some folders unavailable", "一部のフォルダにアクセスできません")
+                Label(warning, systemImage: "exclamationmark.triangle")
+                    .labelStyle(.iconOnly).foregroundStyle(.orange).help(warning)
             }
             Button { showInfo.toggle() } label: {
                 Label(tr("Scan & privacy", "検出と通信の詳細"), systemImage: "hand.raised")
@@ -235,8 +253,8 @@ struct Dashboard: View {
                     }
                     Text(tr("Scan notices  ", "検出時の注意事項  ") + String(model.skipped))
                         .foregroundStyle(.secondary)
-                    Text(tr("A check may send App Store bundle IDs to Apple, cask names to Homebrew and feed requests to app publishers. No scheduled checks or installers.",
-                            "更新確認時には、App Store アプリの識別子を Apple に、Cask 名を Homebrew に送り、各アプリの更新元に問い合わせます。定期確認やインストールは行いません。"))
+                    Text(tr("A check may send App Store bundle IDs to Apple, cask names to Homebrew and feed requests to app publishers. Automatic checks use the same sources while Matoi is open. No installers.",
+                            "更新確認時には、App Store アプリの識別子を Apple に、Cask 名を Homebrew に送り、各アプリの更新元に問い合わせます。自動確認も同じ通信先を使い、Matoi の実行中だけ動作します。インストールは行いません。"))
                     Text(tr("A version match does not verify a download. Use the app or App Store to update.",
                             "バージョンの比較だけでは配布物の安全性は保証できません。更新は各アプリか App Store で行ってください。"))
                 }

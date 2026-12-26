@@ -33,9 +33,16 @@ software. [Upstream documentation](UPSTREAM.md) describes those targets.
 
 ## Use
 
-- Launch to see a local inventory. Choose **Check for updates** (⌘R) to
-  refresh the inventory and fetch version information. Checking on launch
-  is optional and off by default.
+- The default is **Manual**. Launch to see a local inventory. Use **Check
+  for updates** (⌘R) to scan again and fetch version information.
+- In the window or menu bar, choose **On launch only** or a launch check
+  followed by checks every 1, 6, 12 or 24 hours. Enabling a repeating
+  schedule before the first check starts one immediately. Existing launch-only
+  preferences are preserved. Choose **Manual** to disable automatic checks.
+- A new interval starts when a check finishes or you press **Stop**.
+  Matoi skips overlapping checks and never wakes the Mac. If a check
+  was due during sleep, it runs once on resume. The menu shows the
+  next expected check time. Quitting Matoi stops the schedule.
 - **Menu bar count** is on by default. The number is the total in **Updates**
   after the last completed check, even while searching. An ellipsis means
   a check is in progress. A dash means no check has finished or no versions
@@ -43,7 +50,7 @@ software. [Upstream documentation](UPSTREAM.md) describes those targets.
   the menu for the check time, unverified count and a manual refresh.
 - Closing the window keeps the menu available. Reopening it does not trigger
   another check. Quit with ⌘Q or **Quit Matoi**. Turn off **Menu bar count**
-  to quit on window close. Results are in memory only. There is no timer.
+  to quit on window close. Results are in memory only.
 - Search with ⌘F. Updates appear first after a check. **Unverified** includes
   missing sources, failed lookups, uncertain matches and signature metadata
   problems. A version marked current only reflects the selected source.
@@ -68,8 +75,9 @@ metadata. Apple can receive batches of App Store bundle IDs and a storefront
 code. Homebrew can receive cask names. Publishers and redirect destinations
 can see requests for feed URLs, including any query parameters. These
 requests reveal the network address and may reveal which apps are installed.
-The public cask index is cached in the sandbox. Matoi keeps the launch and
-menu bar preferences locally and has no analytics or remote catalogue refresh.
+Scheduled checks make the same requests as manual checks. The public cask
+index is cached in the sandbox. Matoi keeps the schedule and menu bar
+preferences locally and has no analytics or remote catalogue refresh.
 
 The client limits response sizes and checks initial and redirected URL syntax
 for HTTPS on the normal TLS port. It rejects literal IPs, credentials and

@@ -139,18 +139,85 @@ struct MenuCount {
     }
 }
 
+enum CheckSchedule: Int, CaseIterable {
+    case manual = 0, launch = -1, hourly = 1, sixHours = 6, twelveHours = 12, daily = 24
+
+    static let key = "checkScheduleHours"
+
+    static func load(from defaults: UserDefaults) -> Self {
+        // Preserve the launch-only preference of earlier versions.
+        guard defaults.object(forKey: key) != nil else {
+            return defaults.bool(forKey: "checkAtLaunch") ? .launch : .manual
+        }
+        return Self(rawValue: defaults.integer(forKey: key)) ?? .manual
+    }
+
+    var interval: TimeInterval? { rawValue > 0 ? TimeInterval(rawValue * 3600) : nil }
+
+    var title: String {
+        switch self {
+        case .manual: tr("Manual", "手動のみ")
+        case .launch: tr("On launch only", "起動時のみ")
+        case .hourly: tr("On launch and hourly", "起動時と1時間ごと")
+        default: tr("On launch and every \(rawValue) hours", "起動時と\(rawValue)時間ごと")
+        }
+    }
+}
+
 @MainActor
 final class Inventory: ObservableObject {
     @Published private(set) var rows: [Row] = []
-    @Published private(set) var busy = false
+    private enum Trigger { case launch, periodic, manual }
+    @Published private var active: Trigger?
+    var busy: Bool { active != nil }
+    @Published private(set) var nextCheck: Date?
+    @Published var schedule: CheckSchedule {
+        didSet {
+            guard schedule != oldValue else { return }
+            defaults.set(schedule.rawValue, forKey: CheckSchedule.key)
+            if (active == .launch && schedule == .manual) ||
+                (active == .periodic && schedule.interval == nil) {
+                stop()
+            } else if !busy, lastCheck == nil, oldValue.interval == nil, schedule.interval != nil {
+                begin(.periodic)
+            } else {
+                scheduleNext()
+            }
+        }
+    }
     @Published private(set) var lastCheck: Date?
     @Published private(set) var skipped = 0
     @Published private(set) var unreadableRoots = [String]()
     @Published var group = Group.all
     @Published var search = ""
-    private var started = false
-    private let scanner = LocalApplicationInventory()
+    private let defaults: UserDefaults
+    private let scanner: LocalApplicationInventory
+    private let makeChecker: @MainActor () -> UpdateChecker
+    private let wait: @MainActor (Duration) async throws -> Void
     private var task: Task<Void, Never>?
+    private var timer: Task<Void, Never>?
+
+    init(defaults: UserDefaults = .standard, scanner: LocalApplicationInventory = LocalApplicationInventory(),
+         makeChecker: @escaping @MainActor () -> UpdateChecker = Inventory.liveChecker,
+         wait: @escaping @MainActor (Duration) async throws -> Void = {
+             try await Task.sleep(for: $0, tolerance: .seconds(30), clock: .continuous)
+         }) {
+        self.defaults = defaults
+        self.scanner = scanner
+        self.makeChecker = makeChecker
+        self.wait = wait
+        schedule = CheckSchedule.load(from: defaults)
+        begin(.launch)
+    }
+
+    deinit { timer?.cancel() }
+
+    private static func liveChecker() -> UpdateChecker {
+        let fetcher = URLSessionFetcher()
+        let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        let index = CaskIndexProvider(fetcher: fetcher, cacheDirectory: cache)
+        return UpdateChecker(fetcher: fetcher, caskIndex: index)
+    }
 
     var candidates: Int { rows.filter(\.readable).count }
     var checked: Int { rows.filter { $0.outcome != nil }.count }
@@ -164,21 +231,39 @@ final class Inventory: ObservableObject {
         }
     }
 
-    func startIfNeeded(online: Bool) {
-        guard !started else { return }
-        started = true
-        refresh(online: online)
+    // A single deadline belongs to the app, not a window. Missed intervals
+    // during sleep coalesce into one check. A manual check resets the clock.
+    private func scheduleNext() {
+        timer?.cancel()
+        timer = nil
+        nextCheck = nil
+        guard !busy, let interval = schedule.interval else { return }
+        nextCheck = Date().addingTimeInterval(interval)
+        timer = Task { [weak self, wait] in
+            do { try await wait(.seconds(interval)) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.timer = nil
+            self.begin(.periodic)
+        }
     }
 
     func stop() {
         task?.cancel()
-        task = nil
-        busy = false
+        finish()
     }
 
-    func refresh(online: Bool) {
+    private func finish() {
+        task = nil
+        active = nil
+        scheduleNext()
+    }
+
+    func refresh() { begin(.manual) }
+
+    private func begin(_ trigger: Trigger) {
         guard !busy else { return }
-        busy = true
+        active = trigger
+        scheduleNext()
         lastCheck = nil
         task = Task {
             let report = await scanner.scan()
@@ -191,11 +276,8 @@ final class Inventory: ObservableObject {
             }.map(Row.init).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
 
             let apps = rows.filter(\.readable).map(\.app)
-            if online, !apps.isEmpty {
-                let fetcher = URLSessionFetcher()
-                let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-                let index = CaskIndexProvider(fetcher: fetcher, cacheDirectory: cache)
-                let checker = UpdateChecker(fetcher: fetcher, caskIndex: index)
+            if !apps.isEmpty, trigger != .launch || schedule != .manual {
+                let checker = makeChecker()
                 _ = await checker.check(apps) { result in
                     await self.accept(result)
                 }
@@ -207,8 +289,7 @@ final class Inventory: ObservableObject {
                     return $0.group == .updates || $1.group == .all
                 }
             }
-            busy = false
-            task = nil
+            finish()
         }
     }
 
