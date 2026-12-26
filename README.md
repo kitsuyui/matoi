@@ -69,31 +69,48 @@ metadata for up to 512 apps. Hidden directories and background-only helpers
 can be omitted. There is no requirement for administrator credentials, Full
 Disk Access, Accessibility, Automation or a login item.
 
-Matoi reads a local signed baseline and checks the
-[public catalog](https://github.com/kitsuyui/matoi-catalog) on the first
-network check, then when the last successful refresh is at least 24 hours
-old. Manual mode makes no startup requests. Stopping checks or quitting
-also stops catalog refreshes. Open **Scan & privacy** for the active serial,
-rule count and expiration. A warning indicates fallback or missing rules.
+### Update sources
 
-The fixed raw GitHub endpoint serves a single file, capped at 128 KiB.
-The [verifier](Sources/UpdateSources/MatoiCatalog.swift) checks the exact
-bytes using a pinned Ed25519 key and a protocol-specific prefix, then
-validates the schema, allowed sources, issue time and expiry. It rejects
-a lower serial or different content with the same serial. Only authenticated
-current rules can replace the last valid copy. The sandbox stores that copy
-in Application Support and remembers its serial and digest in preferences.
-Deleting both resets this history to the bundled floor. A signing-key change
-requires a reviewed new build. The catalog cannot install software or
-change the key. A compromised signer could still misdirect version checks
-within the permitted sources or suppress checks.
+Matoi looks up store apps by bundle ID with Apple and honors an app's own Sparkle
+or Electron configuration. A confident local Homebrew match takes precedence
+over the [public catalog](https://github.com/kitsuyui/matoi-catalog).
+Catalog entries fill gaps when a Cask match is weak or unavailable. A separate
+successor link only appears for an unlisted App Store product and never
+counts as an update.
 
-If refreshing fails, Matoi retries during the next check. Valid rules can
-still be used. Expired rules do not supply update information. Ordinary
-App Store, app-declared Sparkle and Electron, and Homebrew checks remain
-available independently. An App Store receipt always takes precedence.
-Where a signed successor rule applies to an unlisted app, the App Store
-button opens the separate listing. This is never counted as an update.
+Open **Scan & privacy → Sources and evidence** after a check to inspect the
+exception rules and their publisher references. The references are selectable
+text. Matoi never opens them or uses them as endpoints. The catalog's own CI
+checks references against publisher pages and feeds, GitHub releases and
+Apple product metadata. CI can detect inconsistencies but cannot authenticate
+the file received by your Mac or establish binary safety.
+
+### Catalog changes
+
+The build contains [a reviewed baseline](Matoi/catalog.json). Matoi fetches
+plain JSON from a fixed HTTPS URL on GitHub with no redirects and a 128 KiB
+limit. It checks on the first network scan and after 24 hours, while running.
+Manual mode makes no startup requests. A failed refresh retries on the next
+scan and keeps the last usable rules. The 24-hour interval does not expire
+the rules. No catalog key or renewal is required.
+
+- The [reader](Sources/UpdateSources/MatoiCatalog.swift) validates the schema,
+  bundle IDs, evidence URLs, feed hosts, repository names and App Store IDs.
+  Only Sparkle feeds on three approved hosts, GitHub release lookups and
+  App Store successors are supported. The catalog cannot disable other checks.
+- An unchanged mapping refreshes automatically. If a rule or its evidence
+  changes, choose **Review sources** to see the differences. **Later** keeps
+  the current rules. **Accept changes** applies exactly the displayed revision
+  and starts a new check. Compare with the publisher before accepting changes.
+  A page cited by a contributor can itself be misleading.
+- Matoi stores accepted bytes in Application Support, and the revision and
+  SHA-256 digest in preferences. The digest identifies the local selection.
+  GitHub cannot supply a replacement digest for the same revision. Older
+  revisions and a changed file at the same serial are rejected. Removing
+  both local records resets this history to the built-in baseline.
+  Older Matoi releases use a different catalog format and need a new build.
+
+### Network access
 
 Apple can receive batches of App Store bundle IDs and a storefront code.
 GitHub receives a common catalog request and may see queries for named
@@ -120,11 +137,11 @@ and does not authenticate a publisher or provide notarization.
 ## Tests
 
 The [read-only CI workflow](.github/workflows/verify.yml) runs the same
-`./Matoi/build.sh` used for a local build. Tests use temporary keys, synthetic
-inventories and stub HTTP responses. They check signature failure, replay,
-expiry, caching, source selection, scheduling, menu counts, network policy,
-and the final app's entitlements. No publisher key or network access is
-needed to run the tests.
+`./Matoi/build.sh` used for a local build. Tests use synthetic inventories and stub HTTP
+responses. They cover malformed rules, rollback, offline reuse, review and
+approval, source priority, scheduling, menu counts, network policy and the
+final app's entitlements. The [catalog tests](https://github.com/kitsuyui/matoi-catalog#review-a-change)
+run separately, including live checks of publisher evidence.
 
 ## License
 

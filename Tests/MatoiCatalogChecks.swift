@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import CryptoKit
 import Foundation
 
 private actor Fixture: HTTPFetching {
@@ -59,46 +58,46 @@ private actor Fixture: HTTPFetching {
             UserDefaults.standard.removePersistentDomain(forName: suite)
         }
         let baseline = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
-        let shipped = try MatoiCatalog.decode(baseline, key: MatoiCatalog.publicKey)
-        precondition(shipped.serial >= 2 && shipped.feeds["com.openai.codex"] != nil)
+        let shipped = try MatoiCatalog.decode(baseline)
+        precondition(shipped.serial >= 3 && shipped.feeds["com.openai.codex"] != nil)
+        precondition(shipped.rules.values.allSatisfy { $0.evidence.hasPrefix("https://") })
+        precondition(MatoiCatalogStore.url.lastPathComponent == "catalog.json")
 
-        let key = Curve25519.Signing.PrivateKey()
-        let pub = key.publicKey.rawRepresentation
         let now = Date()
-        let iso = ISO8601DateFormatter()
         let rules = [
-            ["id": "org.example.App", "kind": "github", "value": "example/app"],
-            ["id": "org.example.Test", "kind": "cask", "value": "test"],
-            ["id": "org.example.Helper", "kind": "noSource", "value": ""],
-            ["id": "org.example.Old", "kind": "successor", "value": "123456"]
+            ["id": "org.example.App", "kind": "github", "value": "example/app", "evidence": "https://example.org/app"],
+            ["id": "org.example.Test", "kind": "github", "value": "example/test", "evidence": "https://example.org/test"],
+            ["id": "org.example.Old", "kind": "successor", "value": "123456", "evidence": "https://support.apple.com/en-us/126151"]
         ]
-        func signed(_ serial: Int, _ entries: [[String: String]], start: Double = -300, end: Double = 172800,
-                    domain: Data = MatoiCatalog.domain) throws -> Data {
-            let obj: [String: Any] = ["serial":serial, "schema":1, "issued":iso.string(from: now.addingTimeInterval(start)),
-                                      "expires":iso.string(from: now.addingTimeInterval(end)), "rules":entries]
-            let json = try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
-            let sig = try key.signature(for: domain + json)
-            return Data((sig.base64EncodedString() + "\n").utf8) + json
+        func payload(_ serial: Int, _ entries: [[String: String]], extra: [String: Any] = [:]) throws -> Data {
+            let obj: [String: Any] = ["serial":serial, "schema":2, "rules":entries]
+            return try JSONSerialization.data(withJSONObject: obj.merging(extra) { _, new in new }, options: [.sortedKeys])
         }
-        let first = try signed(1, [], end: 300000)
-        let next = try signed(2, rules)
+        let first = try payload(1, rules)
+        let next = try payload(2, rules)
         func rejects(_ data: Data) {
-            precondition((try? MatoiCatalog.decode(data, key: pub)) == nil)
+            precondition((try? MatoiCatalog.decode(data)) == nil)
         }
-        rejects(baseline)
-        rejects(next + Data([32]))
         rejects(Data(next.prefix(70)))
         rejects(Data(repeating: 0, count: MatoiCatalog.limit + 1))
-        rejects(try signed(2, rules, domain: Data()))
-        rejects(try signed(2, rules + [rules[0]]))
-        rejects(try signed(2, rules, end: 40000000))
+        rejects(try payload(2, rules, extra: ["expires":"2031-01-01"]))
+        rejects(try payload(2, rules, extra: ["serial":true]))
+        rejects(try payload(2, rules + [rules[0]]))
+        rejects(try payload(2, []))
+        var missing = rules[0]
+        missing.removeValue(forKey: "evidence")
+        rejects(try payload(2, [missing]))
+        for evidence in ["http://example.org", "https://localhost/", "https://127.0.0.1/",
+                         "https://u@example.org/", "https://example.com/../abc", "file:///tmp/a"] {
+            rejects(try payload(2, [missing.merging(["evidence":evidence]) { _, new in new }]))
+        }
         for (kind, value) in [("sparkle","https://localhost/feed"), ("sparkle","https://evil.example.com/feed"),
-                              ("github","x/y?redirect=1"), ("cask","../app"), ("successor","https://example.org"),
-                              ("command","shell")] {
-            rejects(try signed(3, [["id":"org.example.Test","kind":kind,"value":value]]))
+                              ("github","x/y?redirect=1"), ("cask","token"), ("successor","https://example.org"),
+                              ("noSource",""), ("command","shell")] {
+            rejects(try payload(3, [["id":"org.example.Test","kind":kind,"value":value,"evidence":"https://example.org/"]]))
         }
         func store(_ date: Date) -> MatoiCatalogStore {
-            MatoiCatalogStore(bundled: first, directory: temp, key: pub, preferences: suite, now: { date })
+            MatoiCatalogStore(bundled: first, directory: temp, preferences: suite, now: { date })
         }
         let failed = await store(now).load(using: Fixture())
         precondition(failed.state == .fallback && failed.serial == 1)
@@ -109,22 +108,43 @@ private actor Fixture: HTTPFetching {
         let requests = await network.requests
         precondition(cached.state == .cached && requests == [MatoiCatalogStore.url])
         let later = now.addingTimeInterval(87000)
-        for bad in [first, next + Data([0]), try signed(2, []), try signed(3, rules, end: 1),
-                    try signed(3, rules, start: 100000)] {
+        var changed = rules
+        changed[0]["value"] = "another/app"
+        changed.removeLast()
+        changed.append(["id":"org.example.New", "kind":"github", "value":"example/new", "evidence":"https://example.org/new"])
+        for bad in [first, next + Data([0]), try payload(2, changed), try payload(Int(Int32.max), rules)] {
             let selection = await store(later).load(using: Fixture(bad))
-            precondition(selection.state == .fallback && selection.serial == 2)
+            precondition(selection.state == .fallback && selection.serial == 2 && selection.review == nil)
         }
-        let expired = await store(now.addingTimeInterval(200000)).load(using: Fixture(first))
-        precondition(expired.state == .unavailable && expired.serial == nil)
-        precondition(expired.unavailableIDs.contains("org.example.App"))
-        let file = temp.appendingPathComponent("catalog.signed")
-        try Data("damaged".utf8).write(to: file)
+        let old = await store(now.addingTimeInterval(10 * 365 * 86400)).load(using: Fixture())
+        precondition(old.state == .fallback && old.serial == 2)
+        let file = temp.appendingPathComponent("catalog.json")
+        let third = try payload(3, changed)
+        let approving = store(later)
+        let held = await approving.load(using: Fixture(third))
+        guard let review = held.review else { preconditionFailure("new rules must be reviewed") }
+        precondition(held.serial == 2 && held.rules == current.rules && review.changes.count == 3)
+        precondition(review.changes.map(\.id) == ["org.example.App","org.example.New","org.example.Old"])
+        precondition(review.changes[2].after == nil && review.changes[1].before == nil)
+        let unchanged = try Data(contentsOf: file)
+        precondition(unchanged == next)
+        let waiting = await approving.load(using: Fixture(next))
+        precondition(waiting.review?.id == review.id)
+        let accepted = try await approving.accept(review)
+        precondition(accepted.serial == 3 && accepted.review == nil)
+        let replay = try? await approving.accept(review)
+        precondition(replay == nil)
+        let fromDisk = await store(now.addingTimeInterval(60)).load(using: Fixture())
+        precondition(fromDisk.serial == 3 && fromDisk.state == .cached)
+        let acceptedBytes = try Data(contentsOf: file)
+        precondition(acceptedBytes == third)
+        try next.write(to: file)
         let rollback = await store(now).load(using: Fixture(first))
         precondition(rollback.state == .unavailable)
-        let recovery = await store(now).load(using: Fixture(next))
-        precondition(recovery.serial == 2)
-        let renewed = await store(later).load(using: Fixture(try signed(3, [])))
-        precondition(renewed.serial == 3 && renewed.count == 0)
+        let lost = await store(now).load(using: Fixture(try payload(4, rules)))
+        precondition(lost.review?.changes.count == rules.count && lost.serial == nil)
+        let recovery = await store(now).load(using: Fixture(third))
+        precondition(recovery.serial == 3 && recovery.review == nil)
 
         let mock = Fixture()
         let index = CaskIndexProvider(fetcher: mock, cacheDirectory: temp)
@@ -158,11 +178,16 @@ private actor Fixture: HTTPFetching {
         guard case .updateAvailable(let github) = outcomes[0].result, github.displayVersion == "2.1",
               case .updateAvailable(let brew) = outcomes[4].result, brew.displayVersion == "2.3"
         else { preconditionFailure("source routing") }
-        precondition(outcomes[1].noSourceReason == .updatedElsewhere)
+        precondition(outcomes[1].noSourceReason == .noPublicFeed)
         precondition(outcomes[2].appStoreTrackID == 123456 && outcomes[2].noSourceReason == .appStoreNotListed)
         precondition(outcomes[3].noSourceReason == .appStoreNotListed)
         let hosts = await mock.requests.compactMap(\.host).sorted()
         precondition(hosts == ["api.github.com","itunes.apple.com"])
+        let declared = InstalledApp(name: "App", path: "App.app", bundleID: "org.example.App",
+                                    shortVersion: "1", build: "1", sparkleFeed: "https://example.org/appcast.xml")
+        _ = await checker.check([declared])
+        let last = await mock.requests.last
+        precondition(last?.absoluteString == declared.sparkleFeed)
         if case .success = await MacRelease.resolve(repository: "example/app", fetcher: mock, arch: .x86_64) {
             preconditionFailure("wrong CPU")
         }
@@ -170,6 +195,6 @@ private actor Fixture: HTTPFetching {
         if case .success = await MacRelease.resolve(repository: "example/app", fetcher: mock, arch: .arm64) {
             preconditionFailure("pre-release counted")
         }
-        print("Catalog signature, freshness, rollback, cache and source checks passed.")
+        print("Catalog evidence, review, rollback, cache and source priority checks passed.")
     }
 }

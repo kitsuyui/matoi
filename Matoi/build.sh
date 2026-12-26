@@ -24,7 +24,7 @@ compile_app=("${compiler[@]}" -I "$tmp" -L "$tmp" -lUpdateSources)
 "${compile_app[@]}" "${inventory[@]}" Matoi/Model.swift Tests/MatoiChecks.swift -o "$tmp/checks"
 "$tmp/checks"
 "${compiler[@]}" "${sources[@]}" Tests/MatoiCatalogChecks.swift -o "$tmp/catalog-checks"
-"$tmp/catalog-checks" Matoi/catalog.signed
+"$tmp/catalog-checks" Matoi/catalog.json
 echo "Offline checks passed."
 
 app="$tmp/Matoi.app"
@@ -42,7 +42,7 @@ if strings "$app/Contents/MacOS/Matoi" | grep -Fx 'https://formulae.brew.sh/api/
     exit 1
 fi
 cp Matoi/Info.plist "$app/Contents/"
-cp Matoi/catalog.signed Matoi/Catalog-LICENSE "$app/Contents/Resources/"
+cp Matoi/catalog.json Matoi/Catalog-LICENSE "$app/Contents/Resources/"
 cp LICENSE NOTICE "$app/Contents/Resources/"
 cp ThirdParty/Installomator/LICENSE "$app/Contents/Resources/Installomator-LICENSE"
 mkdir "$tmp/Matoi.iconset"

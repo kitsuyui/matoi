@@ -265,6 +265,12 @@ final class Inventory: ObservableObject {
         scheduleNext()
     }
 
+    func approve(_ review: CatalogReview) async throws {
+        guard !busy, catalog?.review?.id == review.id else { throw CancellationError() }
+        catalog = try await MatoiCatalogStore.shared.accept(review)
+        refresh()
+    }
+
     func refresh() { begin(.manual) }
 
     private func begin(_ trigger: Trigger) {

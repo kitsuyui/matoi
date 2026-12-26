@@ -110,8 +110,7 @@ public struct UpdateChecker: Sendable {
         self.caskIndex = caskIndex
         self.catalogue = .empty
         self.selection = selection
-        self.builtIn = selection?.catalog?.feeds ?? builtIn
-        self.builtInNoSource = selection?.catalog?.managed ?? []
+        self.builtIn = builtIn
         self.environment = environment
         self.teamID = { _ in nil }
         self.concurrency = max(1, concurrency)
@@ -267,11 +266,6 @@ public struct UpdateChecker: Sendable {
         if app.isAppStore, !catalogueOverrides(app) {
             return await checkAppStore(app, store: store, trace: trace, make: make)
         }
-        #if MATOI
-        if let id = app.bundleID, selection?.unavailableIDs.contains(id) == true {
-            return make(nil, .refused(.invalidSource("catalog unavailable")))
-        }
-        #endif
         let decision = await decide(app, siblings: siblings, trace: trace)
         let lowConfidence: Bool
         if case .source(_, let low) = decision { lowConfidence = low } else { lowConfidence = false }
@@ -406,15 +400,27 @@ public struct UpdateChecker: Sendable {
         }
         trace?.add("Electron: no usable app-update.yml")
         let none = Decision.none(app.bundleID == NoSourceReason.patchedBundleID ? .thisApp : .noPublicFeed)
+        #if MATOI
+        // A publisher exception can fill a gap, but never replace an app's own feed
+        // or a confident local Cask match.
+        let exception = app.bundleID.flatMap { selection?.catalog?.feeds[$0] }
+        #endif
         switch await caskIndex.index() {
         case .success(let index):
             if let match = index.match(for: app, installedBundleIDs: siblings, trace: trace) {
+                #if MATOI
+                if match.lowConfidence, let exception { return .source(exception) }
+                #endif
                 return .source(.homebrewCask(token: match.token), lowConfidence: match.lowConfidence)
             }
+            #if MATOI
+            if let exception { return .source(exception) }
+            #endif
             return none
         case .failure(let reason):
             trace?.add("Homebrew: cask index unavailable (\(reason.message))")
             #if MATOI
+            if let exception { return .source(exception) }
             return .refused(reason)
             #else
             // The index being unreachable must not turn "no other source" into a hard failure for every app.

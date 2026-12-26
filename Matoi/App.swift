@@ -100,6 +100,7 @@ struct Dashboard: View {
     @Binding var showMenuCount: Bool
     let focusRequest: Int
     @State private var showInfo = false
+    @State private var showSources = false
     @State private var launchFailed = false
     @FocusState private var searching: Bool
 
@@ -113,6 +114,11 @@ struct Dashboard: View {
             footer
         }
         .frame(minWidth: 710, minHeight: 420)
+        .sheet(isPresented: $showSources) {
+            if let status = model.catalog {
+                CatalogSheet(model: model, status: status)
+            }
+        }
         .alert(tr("Couldn’t open this app", "アプリを開けませんでした"), isPresented: $launchFailed) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -245,6 +251,10 @@ struct Dashboard: View {
                 Label(warning, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
                     .fixedSize().help(warning)
             }
+            if model.catalog?.review != nil {
+                Button(tr("Review sources", "更新元の変更")) { showSources = true }
+                    .disabled(model.busy)
+            }
             Button { showInfo.toggle() } label: {
                 Label(tr("Scan & privacy", "検出と通信の詳細"), systemImage: "hand.raised")
             }
@@ -259,10 +269,13 @@ struct Dashboard: View {
                     }
                     Text(tr("Scan notices  ", "検出時の注意事項  ") + String(model.skipped))
                         .foregroundStyle(.secondary)
-                    if let status = model.catalog, let serial = status.serial, let expires = status.expires {
-                        Text(tr("Signed catalog #\(serial) · \(status.count) rules",
-                                "署名済み対応表 #\(serial)・\(status.count) 件")).font(.headline)
-                        Text(tr("Expires ", "有効期限 ") + expires.formatted(date: .numeric, time: .shortened))
+                    if let status = model.catalog, let serial = status.serial {
+                        Text(tr("Source catalog #\(serial) · \(status.count) rules",
+                                "対応表 #\(serial)・\(status.count) 件")).font(.headline)
+                        Button(tr("Sources and evidence…", "更新元と根拠を表示…")) {
+                            showInfo = false
+                            showSources = true
+                        }
                         if status.state == .fallback {
                             Text(tr("Refresh failed. Using the last valid rules.",
                                     "取得または検証に失敗したため、有効な対応表を使用中です。"))
@@ -271,8 +284,8 @@ struct Dashboard: View {
                         Text(tr("No valid catalog. Affected apps are unverified.",
                                 "有効な対応表がありません。該当するアプリは未確認です。"))
                     }
-                    Text(tr("Checks use Apple for store IDs, GitHub for signed rules and selected releases, Homebrew for its full index, and publisher feeds. Matoi never installs updates.",
-                            "ストア版の識別子を Apple に送り、GitHub の署名済み対応表と一部のリリース、Homebrew の全件索引、各社のフィードを確認します。インストールは行いません。"))
+                    Text(tr("Checks use Apple for store IDs, GitHub for the source catalog and selected releases, Homebrew for its full index, and publisher feeds. Matoi never installs updates.",
+                            "ストア版の識別子を Apple に送り、GitHub の対応表と一部のリリース、Homebrew の全件索引、各社のフィードを確認します。インストールは行いません。"))
                     Text(tr("A version match does not verify a download. Use the app or App Store to update.",
                             "バージョンの比較だけでは配布物の安全性は保証できません。更新は各アプリか App Store で行ってください。"))
                 }
@@ -281,6 +294,78 @@ struct Dashboard: View {
             }
         }
         .font(.callout).padding(.horizontal, 20).padding(.vertical, 11)
+    }
+}
+
+private struct CatalogSheet: View {
+    @ObservedObject var model: Inventory
+    // Freeze the displayed revision while a scheduled check runs.
+    @State var status: CatalogSelection
+    @Environment(\.dismiss) private var dismiss
+    @State private var saving = false
+    @State private var failed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(tr("Sources and evidence", "更新元と根拠")).font(.title2.bold())
+            if let review = status.review {
+                Text(tr("Proposed changes in #\(review.serial). Check each source before accepting. No changes are applied until you accept.",
+                        "対応表 #\(review.serial) の変更案です。各更新元を確認してください。承認するまで反映されません。"))
+            } else {
+                Text(tr("These exceptions supplement the app's own update information.",
+                        "アプリ自身の更新情報などで確認できない場合の対応表です。"))
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let review = status.review {
+                        ForEach(review.changes) { change in
+                            Text(verbatim: change.id).bold()
+                            if let old = change.before { entry(old, tr("Current", "現在")) }
+                            if let new = change.after { entry(new, tr("Proposed", "変更後")) }
+                            else { Text(tr("Remove this rule", "この項目を削除")).foregroundStyle(.orange) }
+                            Divider()
+                        }
+                    } else {
+                        ForEach(status.rules) { rule in
+                            Text(verbatim: rule.id).bold()
+                            entry(rule, tr("Source", "更新元"))
+                            Divider()
+                        }
+                    }
+                }
+                .textSelection(.enabled)
+            }
+            HStack {
+                if failed { Text(tr("Please check again.", "もう一度更新を確認してください。")).foregroundStyle(.orange) }
+                Spacer()
+                Button(status.review == nil ? tr("Close", "閉じる") : tr("Later", "後で")) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                if let review = status.review {
+                    Button(tr("Accept changes", "変更を承認")) {
+                        saving = true
+                        Task {
+                            do {
+                                try await model.approve(review)
+                                dismiss()
+                            } catch {
+                                saving = false
+                                failed = true
+                            }
+                        }
+                    }
+                    .disabled(saving || model.busy || model.catalog?.review?.id != review.id)
+                }
+            }
+        }
+        .frame(width: 540, height: 420).padding(20)
+    }
+
+    private func entry(_ rule: CatalogRule, _ title: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(verbatim: title + " · " + rule.kind + " · " + rule.value)
+            Text(verbatim: tr("Evidence  ", "根拠  ") + rule.evidence).foregroundStyle(.secondary)
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 

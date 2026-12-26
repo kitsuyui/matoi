@@ -21,6 +21,6 @@ Fixtures/InstallomatorDiscovery/snapshot-manifest.json.
 Matoi is an independent modified version of Patched 0.6.7.
 Changes dated 2026-12-26 include a new sandboxed GUI, icon, build process,
 restricted metadata client, inventory adaptation and offline checks.
-Further changes on 2026-12-26 include signed source rules, local Cask checks,
+Further changes on 2026-12-26 include source rules with publisher references, local Cask checks,
 release metadata support, catalog status and CI. The bundled initial catalog
 is from kitsuyui/matoi-catalog (MIT). See Matoi/Catalog-LICENSE.
