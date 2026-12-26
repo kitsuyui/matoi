@@ -1,3 +1,4 @@
+// Modified for Matoi on 2026-12-26. See NOTICE (GPL-3.0-only).
 import Foundation
 import Darwin
 
@@ -9,6 +10,9 @@ public enum UpdateSource: Sendable, Equatable {
     case homebrewCask(token: String)
     /// The Mac App Store. Only reports a version; Patched never installs these (`app_store_managed`).
     case appStore(trackID: Int)
+    #if MATOI
+    case github(repository: String)
+    #endif
 
     public var kind: String {
         switch self {
@@ -16,6 +20,9 @@ public enum UpdateSource: Sendable, Equatable {
         case .electron: return "electron"
         case .homebrewCask: return "homebrew"
         case .appStore: return "appstore"
+        #if MATOI
+        case .github: return "github"
+        #endif
         }
     }
     public var isAppStore: Bool { if case .appStore = self { return true }; return false }
@@ -24,6 +31,9 @@ public enum UpdateSource: Sendable, Equatable {
         switch self {
         case .sparkle(let feed), .electron(let feed): return feed.absoluteString
         case .homebrewCask(let token): return token
+        #if MATOI
+        case .github(let repository): return repository
+        #endif
         case .appStore(let trackID): return "id\(trackID)"
         }
     }

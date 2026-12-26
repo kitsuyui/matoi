@@ -48,6 +48,9 @@ public enum FetchError: Error, Sendable, Equatable {
 }
 
 public protocol HTTPFetching: Sendable {
+    #if MATOI
+    func caskIndex(ifNoneMatch tag: String?) async throws -> (data: Data?, tag: String?)
+    #endif
     func fetch(_ url: URL, maxBytes: Int) async throws -> Data
     /// As `fetch(_:maxBytes:)`, with `Accept` and `User-Agent` set (the only headers that can be chosen) and, when
     /// `allowedRedirectHosts` is given, redirects limited to those hosts (any other redirect fails the request).
@@ -56,6 +59,11 @@ public protocol HTTPFetching: Sendable {
 }
 
 extension HTTPFetching {
+    #if MATOI
+    public func caskIndex(ifNoneMatch tag: String?) async throws -> (data: Data?, tag: String?) {
+        (try await fetch(CaskIndexProvider.url, maxBytes: FetchLimits.caskIndexBytes), nil)
+    }
+    #endif
     public func fetch(_ url: URL, maxBytes: Int, accept: String?, userAgent: String?, allowedRedirectHosts: Set<String>?) async throws -> Data {
         try await fetch(url, maxBytes: maxBytes)
     }
@@ -162,6 +170,21 @@ public struct URLSessionFetcher: HTTPFetching {
     }
 
     public func fetch(_ url: URL, maxBytes: Int, accept: String?, userAgent: String?, allowedRedirectHosts: Set<String>?) async throws -> Data {
+        let response = try await read(url, maxBytes: maxBytes, accept: accept, userAgent: userAgent,
+                                      allowedRedirectHosts: allowedRedirectHosts, etag: nil)
+        guard let data = response.data else { throw FetchError.http(304) }
+        return data
+    }
+
+    #if MATOI
+    public func caskIndex(ifNoneMatch tag: String?) async throws -> (data: Data?, tag: String?) {
+        try await read(CaskIndexProvider.url, maxBytes: FetchLimits.caskIndexBytes, accept: nil, userAgent: nil,
+                       allowedRedirectHosts: [], etag: tag)
+    }
+    #endif
+
+    private func read(_ url: URL, maxBytes: Int, accept: String?, userAgent: String?,
+                      allowedRedirectHosts: Set<String>?, etag: String?) async throws -> (data: Data?, tag: String?) {
         guard url.isHTTPS else { throw FetchError.insecureScheme(url.absoluteString) }
         #if MATOI
         try Task.checkCancellation()
@@ -177,9 +200,11 @@ public struct URLSessionFetcher: HTTPFetching {
         request.setValue(userAgent ?? Self.userAgent, forHTTPHeaderField: "User-Agent")
         #endif
         if let accept { request.setValue(accept, forHTTPHeaderField: "Accept") }
+        if let etag { request.setValue(etag, forHTTPHeaderField: "If-None-Match") }
         do {
             let (bytes, response) = try await session.bytes(for: request, delegate: HTTPSOnlyRedirectGuard(allowedHosts: allowedRedirectHosts))
             guard let http = response as? HTTPURLResponse else { throw FetchError.transport("non-HTTP response") }
+            if http.statusCode == 304, let etag { return (nil, etag) }
             if (300..<400).contains(http.statusCode) { throw FetchError.insecureRedirect(http.value(forHTTPHeaderField: "Location") ?? url.absoluteString) }
             guard http.statusCode == 200 else { throw FetchError.http(http.statusCode) }
             if http.expectedContentLength > Int64(maxBytes) { throw FetchError.tooLarge }
@@ -194,7 +219,7 @@ public struct URLSessionFetcher: HTTPFetching {
             }
             data.append(contentsOf: chunk)
             if data.count > maxBytes { throw FetchError.tooLarge }
-            return data
+            return (data, http.value(forHTTPHeaderField: "ETag"))
         } catch let error as FetchError {
             throw error
         } catch {

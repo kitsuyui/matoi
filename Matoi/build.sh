@@ -12,7 +12,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 # Positive list. No package plugins, dependency resolution, shell, helper or installer.
-sources=(Sources/UpdateSources/{AppStoreResolver,BoundedFile,BuiltInCatalogue,ElectronResolver,HomebrewResolver,HTTPFetching,MajorUpgrade,Models,RealStateTripwire,SparkleResolver,UpdateChecker,UserCatalogue,VersionComparator}.swift)
+sources=(Sources/UpdateSources/{AppStoreResolver,BoundedFile,MatoiCatalog,ElectronResolver,HomebrewResolver,HTTPFetching,MajorUpgrade,Models,RealStateTripwire,SparkleResolver,UpdateChecker,UserCatalogue,VersionComparator}.swift)
 inventory=(Sources/PatchedClient/{InstalledVendorMetadata,LocalInstalledIcon,LocalInventoryObservation,LocalApplicationInventory}.swift)
 compiler=(xcrun swiftc -target "$(uname -m)-apple-macosx$MACOSX_DEPLOYMENT_TARGET" -swift-version 6 -D MATOI -parse-as-library)
 "${compiler[@]}" -O -whole-module-optimization -emit-library -static -module-name UpdateSources \
@@ -23,6 +23,8 @@ compile_app=("${compiler[@]}" -I "$tmp" -L "$tmp" -lUpdateSources)
 "$tmp/network-checks"
 "${compile_app[@]}" "${inventory[@]}" Matoi/Model.swift Tests/MatoiChecks.swift -o "$tmp/checks"
 "$tmp/checks"
+"${compiler[@]}" "${sources[@]}" Tests/MatoiCatalogChecks.swift -o "$tmp/catalog-checks"
+"$tmp/catalog-checks" Matoi/catalog.signed
 echo "Offline checks passed."
 
 app="$tmp/Matoi.app"
@@ -35,7 +37,12 @@ if grep -Eq 'UpdateInstaller|PatchedHelper|CuratedCatalogueProvider|VendorPackag
     echo "Unexpected installation, helper or remote catalogue symbols." >&2
     exit 1
 fi
+if strings "$app/Contents/MacOS/Matoi" | grep -Fx 'https://formulae.brew.sh/api/cask/' >/dev/null; then
+    echo "Unexpected per-app Cask endpoint." >&2
+    exit 1
+fi
 cp Matoi/Info.plist "$app/Contents/"
+cp Matoi/catalog.signed Matoi/Catalog-LICENSE "$app/Contents/Resources/"
 cp LICENSE NOTICE "$app/Contents/Resources/"
 cp ThirdParty/Installomator/LICENSE "$app/Contents/Resources/Installomator-LICENSE"
 mkdir "$tmp/Matoi.iconset"

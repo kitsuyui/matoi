@@ -94,6 +94,7 @@ struct Row: Identifiable, Sendable {
         case .electron(let feed): "Electron · " + label(feed.host ?? "")
         case .homebrewCask(let token): "Homebrew · " + label(token)
         case .appStore: "App Store"
+        case .github(let repository): "GitHub · " + label(repository)
         case nil: app.isAppStore ? "App Store" : label(app.bundleID ?? "")
         }
     }
@@ -107,7 +108,10 @@ struct Row: Identifiable, Sendable {
         case .updateAvailable:
             return outcome.majorUpgrade == nil ? tr("Update", "更新あり") : tr("Major update", "メジャー更新")
         case .upToDate: return tr("Up to date", "最新")
-        case .noSource: return app.isAppStore ? tr("Not listed", "掲載なし") : tr("No source", "更新元なし")
+        case .noSource:
+            if outcome.noSourceReason == .updatedElsewhere { return tr("Managed separately", "別途管理") }
+            if app.isAppStore, outcome.appStoreTrackID != nil { return tr("Successor available", "後継あり") }
+            return app.isAppStore ? tr("Not listed", "掲載なし") : tr("No source", "更新元なし")
         case .refused(let reason):
             switch reason {
             case .network, .offline: return tr("Network error", "通信エラー")
@@ -192,13 +196,14 @@ final class Inventory: ObservableObject {
     @Published var search = ""
     private let defaults: UserDefaults
     private let scanner: LocalApplicationInventory
-    private let makeChecker: @MainActor () -> UpdateChecker
+    @Published private(set) var catalog: CatalogSelection?
+    private let makeChecker: (@MainActor () -> UpdateChecker)?
     private let wait: @MainActor (Duration) async throws -> Void
     private var task: Task<Void, Never>?
     private var timer: Task<Void, Never>?
 
     init(defaults: UserDefaults = .standard, scanner: LocalApplicationInventory = LocalApplicationInventory(),
-         makeChecker: @escaping @MainActor () -> UpdateChecker = Inventory.liveChecker,
+         makeChecker: (@MainActor () -> UpdateChecker)? = nil,
          wait: @escaping @MainActor (Duration) async throws -> Void = {
              try await Task.sleep(for: $0, tolerance: .seconds(30), clock: .continuous)
          }) {
@@ -212,11 +217,13 @@ final class Inventory: ObservableObject {
 
     deinit { timer?.cancel() }
 
-    private static func liveChecker() -> UpdateChecker {
+    private func liveChecker() async -> UpdateChecker {
         let fetcher = URLSessionFetcher()
         let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
         let index = CaskIndexProvider(fetcher: fetcher, cacheDirectory: cache)
-        return UpdateChecker(fetcher: fetcher, caskIndex: index)
+        let selection = await MatoiCatalogStore.shared.load(using: fetcher)
+        if !Task.isCancelled { catalog = selection }
+        return UpdateChecker(fetcher: fetcher, caskIndex: index, selection: selection)
     }
 
     var candidates: Int { rows.filter(\.readable).count }
@@ -277,7 +284,10 @@ final class Inventory: ObservableObject {
 
             let apps = rows.filter(\.readable).map(\.app)
             if !apps.isEmpty, trigger != .launch || schedule != .manual {
-                let checker = makeChecker()
+                let checker: UpdateChecker
+                if let makeChecker { checker = makeChecker() }
+                else { checker = await liveChecker() }
+                guard !Task.isCancelled else { return }
                 _ = await checker.check(apps) { result in
                     await self.accept(result)
                 }

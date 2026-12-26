@@ -69,15 +69,41 @@ metadata for up to 512 apps. Hidden directories and background-only helpers
 can be omitted. There is no requirement for administrator credentials, Full
 Disk Access, Accessibility, Automation or a login item.
 
-Checks use the built-in feed map, Sparkle and Electron feeds declared by
-installed apps, Apple's public App Store lookup and Homebrew's public cask
-metadata. Apple can receive batches of App Store bundle IDs and a storefront
-code. Homebrew can receive cask names. Publishers and redirect destinations
-can see requests for feed URLs, including any query parameters. These
-requests reveal the network address and may reveal which apps are installed.
-Scheduled checks make the same requests as manual checks. The public cask
-index is cached in the sandbox. Matoi keeps the schedule and menu bar
-preferences locally and has no analytics or remote catalogue refresh.
+Matoi reads a local signed baseline and checks the
+[public catalog](https://github.com/kitsuyui/matoi-catalog) on the first
+network check, then when the last successful refresh is at least 24 hours
+old. Manual mode makes no startup requests. Stopping checks or quitting
+also stops catalog refreshes. Open **Scan & privacy** for the active serial,
+rule count and expiration. A warning indicates fallback or missing rules.
+
+The fixed raw GitHub endpoint serves a single file, capped at 128 KiB.
+The [verifier](Sources/UpdateSources/MatoiCatalog.swift) checks the exact
+bytes using a pinned Ed25519 key and a protocol-specific prefix, then
+validates the schema, allowed sources, issue time and expiry. It rejects
+a lower serial or different content with the same serial. Only authenticated
+current rules can replace the last valid copy. The sandbox stores that copy
+in Application Support and remembers its serial and digest in preferences.
+Deleting both resets this history to the bundled floor. A signing-key change
+requires a reviewed new build. The catalog cannot install software or
+change the key. A compromised signer could still misdirect version checks
+within the permitted sources or suppress checks.
+
+If refreshing fails, Matoi retries during the next check. Valid rules can
+still be used. Expired rules do not supply update information. Ordinary
+App Store, app-declared Sparkle and Electron, and Homebrew checks remain
+available independently. An App Store receipt always takes precedence.
+Where a signed successor rule applies to an unlisted app, the App Store
+button opens the separate listing. This is never counted as an update.
+
+Apple can receive batches of App Store bundle IDs and a storefront code.
+GitHub receives a common catalog request and may see queries for named
+release repositories. Publisher feeds and redirects may expose which apps
+are installed and all requests reveal a network address. Homebrew receives
+a request for the full public Cask index, without app-specific queries.
+The GUI checks locally against that index for up to six hours, then uses
+conditional requests when an ETag is available. A stale index cannot certify
+an app as current. Matoi has no analytics. Scheduled and manual checks use
+the same sources.
 
 The client limits response sizes and checks initial and redirected URL syntax
 for HTTPS on the normal TLS port. It rejects literal IPs, credentials and
@@ -90,6 +116,15 @@ Matoi has no install, self-update, shell execution, helper or background
 service. A local build ties the output to the inputs you selected. It still
 depends on those sources and your toolchain. An ad hoc signature is local
 and does not authenticate a publisher or provide notarization.
+
+## Tests
+
+The [read-only CI workflow](.github/workflows/verify.yml) runs the same
+`./Matoi/build.sh` used for a local build. Tests use temporary keys, synthetic
+inventories and stub HTTP responses. They check signature failure, replay,
+expiry, caching, source selection, scheduling, menu counts, network policy,
+and the final app's entitlements. No publisher key or network access is
+needed to run the tests.
 
 ## License
 

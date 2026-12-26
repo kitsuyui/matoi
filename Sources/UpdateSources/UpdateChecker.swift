@@ -101,14 +101,17 @@ public struct UpdateChecker: Sendable {
     private let storeCountry: String
 
     #if MATOI
-    /// The read-only GUI only needs the compiled feed map and installed metadata.
+    private let selection: CatalogSelection?
     public init(fetcher: any HTTPFetching, caskIndex: any CaskIndexProviding,
-                builtIn: [String: UpdateSource] = BuiltInCatalogue.feeds, environment: HostEnvironment = .current,
+                selection: CatalogSelection? = nil, builtIn: [String: UpdateSource] = [:],
+                environment: HostEnvironment = .current,
                 concurrency: Int = FetchLimits.concurrency, storeCountry: String? = nil) {
         self.fetcher = fetcher
         self.caskIndex = caskIndex
         self.catalogue = .empty
-        self.builtIn = builtIn
+        self.selection = selection
+        self.builtIn = selection?.catalog?.feeds ?? builtIn
+        self.builtInNoSource = selection?.catalog?.managed ?? []
         self.environment = environment
         self.teamID = { _ in nil }
         self.concurrency = max(1, concurrency)
@@ -140,6 +143,9 @@ public struct UpdateChecker: Sendable {
     }
 
     private func catalogueOverrides(_ app: InstalledApp) -> Bool {
+        #if MATOI
+        if app.isAppStore { return false }
+        #endif
         if let id = app.bundleID, sourceEntry(for: id) != nil { return true }
         return false
     }
@@ -164,6 +170,9 @@ public struct UpdateChecker: Sendable {
 
     /// The curated catalogue says this app has no update of its own, and the user's catalogue says nothing about it.
     private func updatedElsewhere(_ app: InstalledApp) -> Bool {
+        #if MATOI
+        if app.isAppStore { return false }
+        #endif
         guard let id = app.bundleID, catalogue.entries[id] == nil else { return false }
         return builtInNoSource.contains(id)
     }
@@ -247,13 +256,22 @@ public struct UpdateChecker: Sendable {
         func make(_ source: UpdateSource?, _ result: CheckResult, low: Bool = false, installable: Bool? = nil,
                   noSource: NoSourceReason? = nil, trackID: Int? = nil) -> AppCheckOutcome {
             // Receipt-bearing apps belong to the App Store, whatever a catalogue override selected.
+            #if MATOI
+            let canInstall = false
+            #else
             let canInstall = app.isAppStore ? false : (installable ?? { if case .updateAvailable = result { return !low }; return false }())
+            #endif
             return AppCheckOutcome(app: app, teamID: team, source: source, lowConfidence: low, installable: canInstall,
                                    result: result, noSourceReason: noSource, appStoreTrackID: trackID)
         }
         if app.isAppStore, !catalogueOverrides(app) {
             return await checkAppStore(app, store: store, trace: trace, make: make)
         }
+        #if MATOI
+        if let id = app.bundleID, selection?.unavailableIDs.contains(id) == true {
+            return make(nil, .refused(.invalidSource("catalog unavailable")))
+        }
+        #endif
         let decision = await decide(app, siblings: siblings, trace: trace)
         let lowConfidence: Bool
         if case .source(_, let low) = decision { lowConfidence = low } else { lowConfidence = false }
@@ -265,7 +283,14 @@ public struct UpdateChecker: Sendable {
             switch source {
             case .sparkle(let feed): resolved = await SparkleResolver.resolve(feed: feed, fetcher: fetcher, environment: environment, installedBuild: app.build, installedShortVersion: app.shortVersion)
             case .electron(let feed): resolved = await ElectronResolver.resolve(feed: feed, fetcher: fetcher, environment: environment)
+            #if MATOI
+            case .github(let repository):
+                resolved = await MacRelease.resolve(repository: repository, fetcher: fetcher, arch: environment.arch)
+            case .homebrewCask(let token):
+                resolved = await caskIndex.index().flatMap { $0.offer(for: token) }
+            #else
             case .homebrewCask(let token): resolved = await HomebrewResolver.resolve(token: token, fetcher: fetcher, environment: environment)
+            #endif
             case .appStore(let trackID):
                 // Only reachable through a hand-written catalogue source; it cannot name a track ID, so refuse.
                 resolved = .failure(.invalidSource("App Store source id\(trackID) cannot be set by catalogue"))
@@ -320,7 +345,12 @@ public struct UpdateChecker: Sendable {
             }
             guard let record = found.records[bundleID.lowercased()] else {
                 trace?.add("App Store lookup (\(storeCountry)): \(bundleID) is not listed")
+                #if MATOI
+                // A separately listed successor is a user-visible link, never a same-app update.
+                return make(nil, .noSource, false, nil, .appStoreNotListed, selection?.catalog?.successors[bundleID])
+                #else
                 return make(nil, .noSource, false, nil, .appStoreNotListed, nil)
+                #endif
             }
             let source = UpdateSource.appStore(trackID: record.trackID)
             trace?.add("App Store lookup (\(storeCountry)): id\(record.trackID) version \(record.version)")
@@ -355,6 +385,9 @@ public struct UpdateChecker: Sendable {
             switch source {
             case .sparkle(let feed), .electron(let feed):
                 return feed.isHTTPS ? .source(source) : .refused(.insecureFeed(feed.absoluteString))
+            #if MATOI
+            case .github: return .source(source)
+            #endif
             case .homebrewCask, .appStore: return .source(source)
             }
         } else if let id = app.bundleID, catalogue.entries[id] != nil {

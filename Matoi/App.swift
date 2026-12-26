@@ -239,6 +239,12 @@ struct Dashboard: View {
                 Label(warning, systemImage: "exclamationmark.triangle")
                     .labelStyle(.iconOnly).foregroundStyle(.orange).help(warning)
             }
+            if let status = model.catalog, status.state == .fallback || status.state == .unavailable {
+                let warning = status.state == .fallback
+                    ? tr("Catalog fallback", "前の対応表を使用中") : tr("Catalog unavailable", "対応表が無効です")
+                Label(warning, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                    .fixedSize().help(warning)
+            }
             Button { showInfo.toggle() } label: {
                 Label(tr("Scan & privacy", "検出と通信の詳細"), systemImage: "hand.raised")
             }
@@ -253,8 +259,20 @@ struct Dashboard: View {
                     }
                     Text(tr("Scan notices  ", "検出時の注意事項  ") + String(model.skipped))
                         .foregroundStyle(.secondary)
-                    Text(tr("A check may send App Store bundle IDs to Apple, cask names to Homebrew and feed requests to app publishers. Automatic checks use the same sources while Matoi is open. No installers.",
-                            "更新確認時には、App Store アプリの識別子を Apple に、Cask 名を Homebrew に送り、各アプリの更新元に問い合わせます。自動確認も同じ通信先を使い、Matoi の実行中だけ動作します。インストールは行いません。"))
+                    if let status = model.catalog, let serial = status.serial, let expires = status.expires {
+                        Text(tr("Signed catalog #\(serial) · \(status.count) rules",
+                                "署名済み対応表 #\(serial)・\(status.count) 件")).font(.headline)
+                        Text(tr("Expires ", "有効期限 ") + expires.formatted(date: .numeric, time: .shortened))
+                        if status.state == .fallback {
+                            Text(tr("Refresh failed. Using the last valid rules.",
+                                    "取得または検証に失敗したため、有効な対応表を使用中です。"))
+                        }
+                    } else if model.catalog != nil {
+                        Text(tr("No valid catalog. Affected apps are unverified.",
+                                "有効な対応表がありません。該当するアプリは未確認です。"))
+                    }
+                    Text(tr("Checks use Apple for store IDs, GitHub for signed rules and selected releases, Homebrew for its full index, and publisher feeds. Matoi never installs updates.",
+                            "ストア版の識別子を Apple に送り、GitHub の署名済み対応表と一部のリリース、Homebrew の全件索引、各社のフィードを確認します。インストールは行いません。"))
                     Text(tr("A version match does not verify a download. Use the app or App Store to update.",
                             "バージョンの比較だけでは配布物の安全性は保証できません。更新は各アプリか App Store で行ってください。"))
                 }

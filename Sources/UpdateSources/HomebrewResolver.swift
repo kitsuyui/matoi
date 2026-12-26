@@ -1,4 +1,8 @@
+// Modified for Matoi on 2026-12-26. See NOTICE (GPL-3.0-only).
 import Foundation
+#if MATOI
+import CryptoKit
+#endif
 
 /// Maps the running macOS major version to Homebrew's release name (used to key cask `variations`).
 enum MacOSName {
@@ -13,11 +17,12 @@ enum MacOSName {
 }
 
 public enum HomebrewResolver {
-    public static let apiBase = "https://formulae.brew.sh/api/cask/"
-
     public static func isValidToken(_ token: String) -> Bool {
         token.range(of: "^[a-z0-9][a-z0-9@+._-]{0,127}$", options: .regularExpression) != nil
     }
+
+    #if !MATOI
+    public static let apiBase = "https://formulae.brew.sh/api/cask/"
 
     public static func resolve(token: String, fetcher: any HTTPFetching, environment: HostEnvironment) async -> Result<UpdateOffer, RefusalReason> {
         guard isValidToken(token), let url = URL(string: apiBase + token + ".json") else {
@@ -32,7 +37,14 @@ public enum HomebrewResolver {
 
     public static func parse(_ data: Data, token: String, environment: HostEnvironment) -> Result<UpdateOffer, RefusalReason> {
         guard data.count <= FetchLimits.feedBytes else { return .failure(.tooLarge) }
-        guard var record = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return .failure(.malformedFeed("cask JSON")) }
+        guard let record = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return .failure(.malformedFeed("cask JSON")) }
+        return parse(record, token: token, environment: environment)
+    }
+
+    #endif
+
+    fileprivate static func parse(_ entry: [String: Any], token: String, environment: HostEnvironment) -> Result<UpdateOffer, RefusalReason> {
+        var record = entry
         let name = MacOSName.name(forMajor: environment.osMajor)
         let platform = name.map { environment.arch == .arm64 ? "arm64_\($0)" : $0 }
         if let platform, let variations = record["variations"] as? [String: [String: Any]], let variation = variations[platform] {
@@ -154,6 +166,12 @@ public struct CaskIndex: Sendable, Equatable {
     /// token -> lower-cased bundle IDs it mentions.
     private let idsByToken: [String: Set<String>]
     private let meta: [String: CaskMeta]
+    #if MATOI
+    private var offers = [String: Result<UpdateOffer, RefusalReason>]()
+    func offer(for token: String) -> Result<UpdateOffer, RefusalReason> {
+        offers[token] ?? .failure(.invalidSource("Cask absent or disabled"))
+    }
+    #endif
 
     public init(tokensByApp: [String: [String]]) {
         self.tokensByApp = tokensByApp; identities = [:]; evidence = [:]; idsByToken = [:]; meta = [:]
@@ -201,7 +219,7 @@ public struct CaskIndex: Sendable, Equatable {
         return found
     }
 
-    public init(decoding data: Data) throws {
+    public init(decoding data: Data, environment: HostEnvironment = .current) throws {
         guard let entries = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { throw CatalogueError(message: "invalid index") }
         var map: [String: [String]] = [:], ids: [String: Set<String>] = [:]
         var evidence: [String: [String: EvidenceStrength]] = [:], idsByToken: [String: Set<String>] = [:], metas: [String: CaskMeta] = [:]
@@ -214,6 +232,12 @@ public struct CaskIndex: Sendable, Equatable {
         func bundleID(_ value: String) -> Bool { BundleIDSyntax.isValid(value) }
         for entry in entries {
             guard let token = entry["token"] as? String, entry["deprecated"] as? Bool != true, entry["disabled"] as? Bool != true else { continue }
+            #if MATOI
+            guard HomebrewResolver.isValidToken(token), offers[token] == nil else {
+                throw CatalogueError(message: "invalid or duplicate cask token")
+            }
+            offers[token] = HomebrewResolver.parse(entry, token: token, environment: environment)
+            #endif
             var declared: Set<String> = []
             var info = CaskMeta()
             info.normalisedToken = Self.normalise(token)
@@ -371,10 +395,15 @@ public protocol CaskIndexProviding: Sendable {
     func index() async -> Result<CaskIndex, RefusalReason>
 }
 
-/// Downloads `cask.json`, keeps it under the cache directory for 24 hours, and builds a `CaskIndex`.
+/// The GUI checks versions from the index itself, so revalidate it more frequently.
 public actor CaskIndexProvider: CaskIndexProviding {
     public static let url = URL(string: "https://formulae.brew.sh/api/cask.json")!
+    #if MATOI
+    public static let ttl: TimeInterval = 6 * 60 * 60
+    private var loading: Task<Result<CaskIndex, RefusalReason>, Never>?
+    #else
     public static let ttl: TimeInterval = 24 * 60 * 60
+    #endif
     private let fetcher: any HTTPFetching
     private let cacheFile: URL
     private let now: @Sendable () -> Date
@@ -400,31 +429,77 @@ public actor CaskIndexProvider: CaskIndexProviding {
 
     public func index() async -> Result<CaskIndex, RefusalReason> {
         if let memo { return memo }
+        #if MATOI
+        // A provider lives for one scan. Share the same in-flight fetch across rows.
+        if let loading { return await loading.value }
+        let task = Task { await self.load() }
+        loading = task
+        let result = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        loading = nil
+        #else
         let result = await load()
+        #endif
         memo = result
         return result
     }
 
     private func cached() -> (data: Data, fresh: Bool)? {
         guard let file = try? BoundedFile.read(cacheFile, maxBytes: FetchLimits.caskIndexBytes), !file.data.isEmpty else { return nil }
-        return (file.data, now().timeIntervalSince(file.modified) < Self.ttl)
+        return (file.data, (0..<Self.ttl).contains(now().timeIntervalSince(file.modified)))
     }
 
     private func load() async -> Result<CaskIndex, RefusalReason> {
         let cache = cached()
         if let cache, cache.fresh, let index = try? CaskIndex(decoding: cache.data) { return .success(index) }
         do {
+            #if MATOI
+            let tag = cache.flatMap { cachedTag(for: $0.data) }
+            let response = try await fetcher.caskIndex(ifNoneMatch: tag)
+            guard let data = response.data ?? (tag != nil ? cache?.data : nil) else {
+                return .failure(.malformedFeed("missing cask index"))
+            }
+            #else
             let data = try await fetcher.fetch(Self.url, maxBytes: FetchLimits.caskIndexBytes)
+            #endif
             let index: CaskIndex
             do { index = try CaskIndex(decoding: data) } catch { return .failure(.malformedFeed("cask index")) }
+            #if MATOI
+            try Task.checkCancellation()
+            if response.data == nil {
+                // HTTP 304. Keep the content and refresh only the validation time.
+                try? FileManager.default.setAttributes([.modificationDate: now()], ofItemAtPath: cacheFile.path)
+            } else {
+                store(data)
+                if let tag = response.tag {
+                    let metadata = Validator(tag: tag, hash: Data(SHA256.hash(data: data)))
+                    try? JSONEncoder().encode(metadata).write(to: validatorURL, options: .atomic)
+                } else { try? FileManager.default.removeItem(at: validatorURL) }
+            }
+            #else
             store(data)
+            #endif
             return .success(index)
         } catch {
-            // Offline or blocked: a stale cache is still better than no Homebrew matching at all.
+            #if !MATOI
+            // The upstream client only uses the stale index for matching.
             if let cache, let index = try? CaskIndex(decoding: cache.data) { return .success(index) }
+            #endif
             return .failure((error as? FetchError)?.refusal ?? .network(error.localizedDescription))
         }
     }
+
+    #if MATOI
+    private struct Validator: Codable { let tag: String; let hash: Data }
+    private var validatorURL: URL { cacheFile.appendingPathExtension("etag") }
+
+    private func cachedTag(for data: Data) -> String? {
+        guard let file = try? BoundedFile.read(validatorURL, maxBytes: 1024),
+              let metadata = try? JSONDecoder().decode(Validator.self, from: file.data),
+              metadata.tag.wholeMatch(of: /(?:W\/)?"[A-Za-z0-9_:.+\/=-]{1,240}"/) != nil,
+              metadata.hash == Data(SHA256.hash(data: data)) else { return nil }
+        return metadata.tag
+    }
+    #endif
 
     private func store(_ data: Data) {
         let directory = cacheFile.deletingLastPathComponent()
